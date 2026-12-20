@@ -153,12 +153,16 @@ async fn written_until(
 /// A running gesture capture session over `raw`: the gesture button diverted
 /// with raw XY, then the middle button diverted plainly.
 struct Session {
+    incoming: mpsc::UnboundedSender<Vec<u8>>,
+    inputs: mpsc::UnboundedReceiver<CapturedInput>,
     shutdown: oneshot::Sender<CaptureSessionStop>,
     task: tokio::task::JoinHandle<Result<CaptureSessionOutcome, CaptureSessionFailure>>,
 }
 
 impl Session {
     async fn start(raw: ScriptedRawHidChannel) -> Self {
+        let incoming = raw.incoming_sender();
+        let (sink, inputs) = mpsc::unbounded_channel();
         let route = DeviceRoute::Direct {
             vendor_id: 0x046d,
             product_id: 0xb35b,
@@ -171,7 +175,6 @@ impl Session {
         );
         let (shutdown, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let (sink, _inputs) = mpsc::unbounded_channel();
             let (_signal, device_io) = device_io_channel();
             let spec = CaptureSpec {
                 capture_thumbwheel: true,
@@ -188,7 +191,12 @@ impl Session {
             };
             run_capture_session(route, spec, host).await
         });
-        Self { shutdown, task }
+        Self {
+            incoming,
+            inputs,
+            shutdown,
+            task,
+        }
     }
 
     /// Stop the session and require that it handed every control back.
@@ -369,6 +377,38 @@ async fn idle_probe_does_not_infer_a_reset_from_an_unknown_mode() {
     .await;
 
     assert_eq!(*wheel.lock().unwrap(), 0xff);
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn wheel_repair_preserves_the_release_of_a_held_button() {
+    let (mut session, handle, _, wheel) = create_test_context().await;
+    while let Ok(input) = session.inputs.try_recv() {
+        assert!(matches!(input, CapturedInput::ButtonDiverted(_)));
+    }
+    let mut report = vec![0; 20];
+    report[..4].copy_from_slice(&[0x11, 0xff, REPROG_INDEX, 0]);
+    report[4..6].copy_from_slice(&MIDDLE_CID.to_be_bytes());
+    session.incoming.send(report.clone()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), session.inputs.recv())
+            .await
+            .unwrap(),
+        Some(CapturedInput::ButtonDown(ButtonId::MiddleClick))
+    );
+
+    *wheel.lock().unwrap() = 0;
+    advance_to_probe().await;
+    written_until(&handle, "wheel repair", |_| *wheel.lock().unwrap() == 1).await;
+    report[4..6].fill(0);
+    session.incoming.send(report).unwrap();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), session.inputs.recv())
+            .await
+            .expect("the held button must still release"),
+        Some(CapturedInput::ButtonUp(ButtonId::MiddleClick))
+    );
     session.stop().await;
 }
 
