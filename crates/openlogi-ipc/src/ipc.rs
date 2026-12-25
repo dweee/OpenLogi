@@ -204,7 +204,8 @@ pub use succession::Identity;
 ///      keyboard macro, sent as its source text. `ButtonId::{WheelScrollUp,
 ///      WheelScrollDown}` appended — one notch of the main wheel as a bindable
 ///      control. `Action::SavedMacro` appended after `Action::Macro` — a macro
-///      from the config's `[macros]` library, sent as its name.
+///      from the config's `[macros]` library, sent as its name. `Agent::notify_haptic`
+///      appended for bounded feedback from local clients.
 pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the
@@ -952,6 +953,28 @@ pub struct NoticeObservation {
     pub language: Option<String>,
 }
 
+/// A notification is one bounded operation, even when two pulses are requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HapticPattern {
+    /// One confirmation pulse.
+    Single,
+    /// Two pulses separated by a short pause.
+    Double,
+}
+
+/// Why the agent could not confirm the complete notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HapticNotificationError {
+    /// No usable haptic device, or the target changed between pulses.
+    Unavailable,
+    /// More than one online haptic device.
+    Ambiguous,
+    /// Another notification, ring feedback, shutdown or cooldown takes priority.
+    Busy,
+    /// A play failed or timed out. A pulse may have reached the device.
+    Failed,
+}
+
 /// Why an Actions Ring interaction command was rejected.
 ///
 /// Variants are append-only because this enum crosses bincode IPC.
@@ -1290,4 +1313,6 @@ pub trait Agent {
     /// firmware engine is off, the agent turns it on for a burst of plays and
     /// back off once they stop, as it does for a ring session.
     async fn play_haptic(route: DeviceRoute, pulse: HapticPulse) -> Result<(), WriteError>;
+    /// Notify the sole online haptic device without changing its configuration.
+    async fn notify_haptic(pattern: HapticPattern) -> Result<(), HapticNotificationError>;
 }

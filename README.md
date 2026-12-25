@@ -75,7 +75,7 @@ Things OpenLogi does that Options+ won't:
 - **Run on Linux.** Linux is a first-class platform in OpenLogi.
 - **Gestures on supported buttons.** Assign gesture actions to supported controls — or turn gestures off entirely.
 - **Plain-text config.** Everything is one TOML file you can sync between machines however you like.
-- **Script it.** A real CLI alongside the GUI: a JSON [automation API](docs/USAGE.md#automation-api) for DPI, SmartShift, Fn-lock, and report rate, [haptic pulses](docs/USAGE.md#haptic-feedback) on mice that have them, plus hardware diagnostics.
+- **Script it.** A real CLI alongside the GUI: a JSON [automation API](docs/USAGE.md#automation-api) for DPI, SmartShift, Fn-lock, and report rate, [haptic pulses](docs/USAGE.md#haptic-feedback) and [haptic notifications](docs/USAGE.md#haptic-notifications) on mice that have them, plus hardware diagnostics.
 
 ## Features
 
@@ -167,6 +167,7 @@ Feature coverage depends on what each device reports; the app shows only the con
 | Timed keyboard macros and the macro library | Not yet tested | ✓ | Not yet tested |
 | Main-wheel notch bindings | Not yet tested | ✓ | Not yet tested |
 | Import Smart Actions from Logi Options+ | Not yet tested | ✓ | — (Options+ has no Linux version) |
+| [Haptic notifications](docs/USAGE.md#haptic-notifications) with one online HID++ `0x19b0` device | ✓ | ✓ | ✓ |
 | Per-application profiles | ✓ | ✓ | X11, wlroots (sway, Hyprland), GNOME with the [companion extension](crates/openlogi-hook/gnome-shell-extension/README.md), KDE Plasma with the [companion KWin script](crates/openlogi-hook/kwin-script/README.md) |
 | Mouse profile follows the window under the pointer | ✓ | ✓ | X11 only |
 | Actions Ring at the cursor | ✓ | ✓ | ✓; GNOME Wayland needs the [companion extension](crates/openlogi-hook/gnome-shell-extension/README.md) |
