@@ -47,7 +47,7 @@ pub use pointer::{
 
 mod probe;
 pub use probe::{
-    DesktopPoint, DisplayBounds, EdgeSide, ExposedEdge, PointerProbe, PointerState, WarpError,
+    DesktopPoint, DisplayBounds, EdgeSide, ExposedEdge, PointerProbe, PointerState, WarpError, held_modifiers,
 };
 
 /// Logitech's USB/Bluetooth vendor id (`0x046D`), widened from
