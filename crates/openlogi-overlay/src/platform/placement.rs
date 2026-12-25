@@ -469,7 +469,6 @@ fn covering_window_options(display: &dyn PlatformDisplay) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Maximized(display.bounds())),
         display_id: Some(display.id()),
-        window_decorations: Some(gpui::WindowDecorations::Client),
         ..ring_window_options()
     }
 }
@@ -590,6 +589,11 @@ mod tests {
             )))
         );
         assert_eq!(ring.options.display_id, Some(DisplayId::from(1)));
+        assert_eq!(
+            ring.options.window_decorations,
+            Some(gpui::WindowDecorations::Client),
+            "ring fallback windows must never request server-side frames"
+        );
     }
 
     #[cfg(target_os = "linux")]

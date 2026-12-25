@@ -82,8 +82,9 @@ use devices::{
     config_keeps_os_layout, configured_dpi, configured_force_sensing, configured_report_rate,
     configured_wheel_mode, gesture_haptic_route, host_switch_links, is_hidpp_device,
     keeps_os_layout, main_wheel_divert, newly_kept_os_layouts, os_layout_appeared, pick_current,
-    plan_disabled_keys_recovery, plan_reapply, published_inventories, reconnect_follower_cookies,
-    same_device_lifecycle, saved_speed, settings_moved, stable_id, wheel_inverted,
+    plan_disabled_keys_recovery, plan_reapply, preferred_device, published_inventories,
+    reconnect_follower_cookies, same_device_lifecycle, saved_speed, settings_moved, stable_id,
+    wheel_inverted,
 };
 
 /// The minimal per-device facts the agent needs: the config key (binding /
@@ -1403,12 +1404,7 @@ impl Orchestrator {
                 device_key: key.to_owned(),
                 rumble: pad
                     .rumble
-                    .then(|| {
-                        self.devices
-                            .iter()
-                            .find(|device| device.config_key == key)
-                            .and_then(haptic_route)
-                    })
+                    .then(|| preferred_device(&self.devices, key).and_then(haptic_route))
                     .flatten(),
             })
             .collect()
@@ -2297,10 +2293,7 @@ impl Orchestrator {
         ring_name: Option<&str>,
     ) -> Option<ActionRingSessionSpec> {
         let key = triggering_device.or_else(|| self.current_key())?;
-        let device = self
-            .devices
-            .iter()
-            .find(|device| device.config_key == key)?;
+        let device = preferred_device(&self.devices, key)?;
         let ring = self.config.action_ring(key);
         if !ring.enabled {
             return None;

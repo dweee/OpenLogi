@@ -1129,6 +1129,9 @@ pub(crate) fn ring_window_options() -> WindowOptions {
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
+        // Request client-side (frameless) decorations so any Wayland
+        // `xdg_toplevel` fallback never gets a server-side frame on KWin.
+        window_decorations: Some(gpui::WindowDecorations::Client),
         app_id: Some(RING_APP_ID.to_string()),
         ..WindowOptions::default()
     }

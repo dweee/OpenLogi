@@ -666,7 +666,14 @@ impl Running {
             .action_ring_session(device_key, ring)
         {
             let haptic_route = session.haptic_route.clone();
+            let session_device = session.device_key.clone();
             let invocation = self.inputs.ring.begin(session);
+            debug!(
+                session_id = invocation.session_id,
+                device = %session_device,
+                haptics = haptic_route.is_some(),
+                "Actions Ring session opened"
+            );
             // Re-arm the firmware haptic engine before the first buzz: power
             // transitions can clear it, after which plays are accepted
             // without feedback. This still precedes every hover, because the
