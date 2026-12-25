@@ -524,6 +524,7 @@ fn virtual_gamepad_record(mouse: &DeviceRecord) -> DeviceRecord {
         battery: None,
         settings_revision: 0,
         stale_pairings: Vec::new(),
+        camera_pan_tilt: None,
     }
 }
 

@@ -788,9 +788,7 @@ fn handle_wheel_turn(
         .take_while(|_| {
             try_queue_action(
                 action_tx,
-                action.clone(),
-                target,
-                PressControl::Button(button),
+                QueuedAction::Bound(action.clone(), target, PressControl::Button(button)),
             )
         })
         .count();

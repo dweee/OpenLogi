@@ -369,9 +369,8 @@ impl InputDispatcher {
         if let Some((button, ticks)) = vertical_turn(scroll) {
             let key = session.device_key();
             let (binding, pointer) = self.binding_for(session, plan, button, false);
-            let binding = binding.filter(|_| {
-                !openlogi_inject::zoom_gesture_engaged() && !zoom_engaged
-            });
+            let binding =
+                binding.filter(|_| !openlogi_inject::zoom_gesture_engaged() && !zoom_engaged);
             let turn = {
                 let wheel = &mut self.wheels.for_session(session).main;
                 match wheel.turn(binding, button, ticks, Instant::now()) {
@@ -404,11 +403,8 @@ impl InputDispatcher {
         let notches = self.zoom_notches.entry(session.clone()).or_default();
         let Some(zoom) = wheel_zoom::engaged(plan.wheel_zoom, WheelKeys::now()) else {
             notches.reset();
-            self.outputs.post_main_wheel_scroll(
-                session,
-                scroll,
-                plan.momentum.resolve(),
-            );
+            self.outputs
+                .post_main_wheel_scroll(session, scroll, plan.momentum.resolve());
             return;
         };
         self.outputs.scroll.cancel_hidpp_session(session);

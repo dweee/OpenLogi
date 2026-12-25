@@ -43,7 +43,7 @@ fn target(snapshot: &AgentSnapshot) -> Result<DeviceRoute, Error> {
 pub(super) async fn notify(server: &AgentServer, pattern: HapticPattern) -> Result<(), Error> {
     let route = target(&server.observable.snapshot())?;
     sequence(&server.notification_breaker, pattern, || async {
-        if server.ring_haptics.sessions().paused || server.action_ring.is_showing() {
+        if server.ring_haptics.sessions().is_paused() || server.action_ring.is_showing() {
             return Err(Error::Busy);
         }
         // A disconnect during the gap must not send the second pulse to

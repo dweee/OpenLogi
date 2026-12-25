@@ -161,6 +161,11 @@ impl Sessions {
         };
     }
 
+    /// Whether the agent is leaving or handing over, so no session may arm.
+    pub(super) fn is_paused(&self) -> bool {
+        matches!(self.phase, Phase::Paused { .. })
+    }
+
     /// The agent stays after [`Self::finish`]: sessions arm again, and the
     /// next client play opens a new burst. A hand-back the worker has not
     /// taken yet is dropped with the pause: it would end sessions that open

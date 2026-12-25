@@ -7,7 +7,9 @@
 
 #[cfg(test)]
 use crate::binding::{Action, ButtonId};
-use crate::config::{Config, DeviceConfig, GKeyOwner, GamepadConfig, GamingKeyMode, GestureHaptics};
+use crate::config::{
+    Config, DeviceConfig, GKeyOwner, GamepadConfig, GamingKeyMode, GestureHaptics,
+};
 #[cfg(test)]
 use crate::config::{LightSettings, Lighting, LinkConfig};
 use crate::device::Capabilities;

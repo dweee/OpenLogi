@@ -1461,7 +1461,7 @@ fn a_bound_wheel_direction_fires_once_per_notch_and_swallows_the_turn() {
     assert_eq!(turn(1.0, 0), Some(EventDisposition::Suppress));
     assert_eq!(
         queued.try_recv().expect("the notch queues the macro"),
-        (
+        QueuedAction::Bound(
             key_macro.clone(),
             target,
             PressControl::Button(ButtonId::WheelScrollUp)

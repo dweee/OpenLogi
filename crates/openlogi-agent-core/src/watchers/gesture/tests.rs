@@ -1102,7 +1102,10 @@ impl GestureFixture {
         directions: &[GestureDirection],
     ) -> Vec<ActionRequest> {
         let session = session_id(7);
-        let mut send = |input| self.dispatcher.dispatch(&session, plan, input);
+        let mut send = |input| {
+            self.dispatcher
+                .dispatch(&session, plan, input, std::time::Instant::now())
+        };
         send(CapturedInput::ButtonDown(button));
         for &direction in directions {
             send(CapturedInput::Gesture(button, direction));
@@ -1265,7 +1268,12 @@ async fn a_diverted_main_wheel_runs_its_bound_action_once_per_notch() {
     let id = session_id(7);
     let per_notch = std::num::NonZeroU8::new(15).unwrap();
     let mut turn = |delta| {
-        dispatcher.dispatch(&id, &plan, CapturedInput::MainWheel { delta, per_notch });
+        dispatcher.dispatch(
+            &id,
+            &plan,
+            CapturedInput::MainWheel { delta, per_notch },
+            std::time::Instant::now(),
+        );
         std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>()
     };
 
