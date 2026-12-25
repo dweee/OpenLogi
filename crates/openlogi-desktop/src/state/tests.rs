@@ -58,6 +58,7 @@ mod flow;
 mod fn_lock;
 pub(crate) mod force_sensing;
 mod gamepad;
+mod gesture_haptics;
 pub(crate) mod keypad_pages;
 mod light_adoption;
 mod lighting;
