@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::application_target::ApplicationTarget;
 use super::category::Category;
+use super::custom_shortcut::CustomShortcut;
 use super::gamepad::GamepadButton;
 use super::key_combo::KeyCombo;
 use super::key_macro::KeyMacro;
@@ -153,9 +154,9 @@ pub enum Action {
     ///
     /// Holds the structured chord data so `openlogi_inject::execute` can post the
     /// real keystroke (macOS: CGEventPost with the encoded modifier flags).
-    /// The `display` field is used by [`Action::label`] so the popover
-    /// shows the user-friendly chord name.
-    CustomShortcut(KeyCombo),
+    /// [`Action::label`] shows the shortcut's optional user-chosen name, or
+    /// the chord when it has none.
+    CustomShortcut(CustomShortcut),
 
     // ── System (appended) ────────────────────────────────────────────────────
     /// Put the computer to sleep. Appended after `CustomShortcut` because the
@@ -293,6 +294,11 @@ pub enum Action {
     /// a tap shorter than a game's poll interval is never seen. Appended —
     /// variant order is wire format.
     GamepadButton(GamepadButton),
+    /// Open the device's Actions Ring of this name
+    /// ([`ActionRingConfig::rings`](super::ActionRingConfig::rings)) at the
+    /// pointer, as [`Action::ShowActionsRing`] opens its main ring. Appended —
+    /// variant order is wire format.
+    ShowNamedActionsRing(String),
 }
 
 /// Which of a held chord's keys stay down for the lifetime of the press.
@@ -438,7 +444,7 @@ macro_rules! derive_action_core {
                 match self {
                     $( Action::$variant => $label.into(), )*
                     Action::SetDpiPreset(i) => format!("DPI Preset {}", i + 1),
-                    Action::CustomShortcut(combo) => combo.rendered_label(),
+                    Action::CustomShortcut(shortcut) => shortcut.display_label(),
                     Action::TypeText(s) => format!("Type \"{s}\""),
                     Action::RunAppleScript(_) => "Run AppleScript".into(),
                     Action::RunShellCommand(_) => "Run Command".into(),
@@ -455,6 +461,7 @@ macro_rules! derive_action_core {
                     Action::Macro(key_macro) => key_macro.label(),
                     Action::SavedMacro(name) => format!("Macro: {name}"),
                     Action::GamepadButton(button) => format!("Gamepad {}", button.name()),
+                    Action::ShowNamedActionsRing(name) => format!("Ring: {name}"),
                 }
             }
 
@@ -479,7 +486,8 @@ macro_rules! derive_action_core {
                     | Action::HoldModifier(_)
                     | Action::Macro(_)
                     | Action::SavedMacro(_)
-                    | Action::GamepadButton(_) => None,
+                    | Action::GamepadButton(_)
+                    | Action::ShowNamedActionsRing(_) => None,
                 }
             }
 
@@ -514,7 +522,9 @@ macro_rules! derive_action_core {
                     | Action::Macro(_)
                     | Action::SavedMacro(_) => Category::Editing,
                     Action::SetDpiPreset(_) => Category::Dpi,
-                    Action::OpenApplication(_) => Category::System,
+                    Action::OpenApplication(_) | Action::ShowNamedActionsRing(_) => {
+                        Category::System
+                    }
                     Action::GamepadButton(_) => Category::Gamepad,
                 }
             }

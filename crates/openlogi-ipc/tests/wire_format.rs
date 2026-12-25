@@ -34,8 +34,8 @@ use std::fmt::Write;
 use bincode::Options;
 use openlogi_core::app::ForegroundApp;
 use openlogi_core::binding::{
-    Action, ActionRingIcon, ActionRingSize, ActionRingSlot, ButtonId, GKey, GKeyProfile, GKeySlot,
-    GridKey, GridSlot, KeyCombo, KeypadPage, ModeKey,
+    Action, ActionRingIcon, ActionRingSize, ButtonId, GKey, GKeyProfile, GKeySlot,
+    GestureDirection, GridKey, GridSlot, KeyCombo, KeypadPage, ModeKey,
 };
 use openlogi_core::config::{
     ConfigRevision, FlowPeerName, FlowPublicKey, Lighting, ScrollResolution,
@@ -55,15 +55,16 @@ use openlogi_core::hid::{
     SmartShiftMode, SmartShiftStatus, SmartShiftThreshold, TunableTorque, WriteError,
 };
 use openlogi_ipc::{
-    ActionRingCommandError, ActionRingInvocation, ActionRingPresentation, AgentRequest,
-    AgentResponse, AgentSnapshot, AgentStatus, BacklightObservation, ChosenLight, ClientKind,
-    ConfigReloadError, FlowIdentity, FlowLinkState, FlowPairTarget, FlowPairingCommandError,
-    FlowPairingFailure, FlowPairingPeer, FlowPairingPhase, FlowPeerStatus, FlowPlatform,
-    FlowStatus, ForegroundApps, FoundDevice, HapticNotificationError, HapticPattern, Identity,
-    InventoryHealth, LockKeyChange, LockKeyObservation, MonitorEvent, Notice, NoticeKind,
-    NoticeObservation, Observation, ObservedLight, PROTOCOL_VERSION, PairingCommandError,
-    PairingFailure, PairingPhase, PairingUpdate, RingObservation, SavedConfig, SavedConfigVerdict,
-    SecureInput, VirtualKeyboardStatus,
+    ActionFeedbackObservation, ActionRingCommandError, ActionRingInvocation, ActionRingNode,
+    ActionRingPresentation, AgentRequest, AgentResponse, AgentSnapshot, AgentStatus,
+    BacklightObservation, ChosenLight, ClientKind, ConfigReloadError, FlowIdentity, FlowLinkState,
+    FlowPairTarget, FlowPairingCommandError, FlowPairingFailure, FlowPairingPeer, FlowPairingPhase,
+    FlowPeerStatus, FlowPlatform, FlowStatus, ForegroundApps, FoundDevice, GestureHint,
+    GestureHintObservation, HapticNotificationError, HapticPattern, Identity, InventoryHealth,
+    LockKeyChange, LockKeyObservation, MonitorEvent, Notice, NoticeKind, NoticeObservation,
+    Observation, ObservedLight, PROTOCOL_VERSION, PairingCommandError, PairingFailure,
+    PairingPhase, PairingUpdate, RingObservation, SavedConfig, SavedConfigVerdict, SecureInput,
+    VirtualKeyboardStatus,
 };
 use succession::{Compat, Run};
 
@@ -191,16 +192,16 @@ fn request_variant_order() {
     assert_wire(
         &AgentRequest::ActionRingHover {
             session_id: 42,
-            slot: ActionRingSlot::TopRight,
+            path: vec![1, 0],
         },
-        "132a01",
+        "132a020100",
     );
     assert_wire(
         &AgentRequest::ActionRingActivate {
             session_id: 42,
-            slot: ActionRingSlot::TopRight,
+            path: vec![1, 0],
         },
-        "142a01",
+        "142a020100",
     );
     assert_wire(&AgentRequest::ActionRingCancel { session_id: 42 }, "152a");
     assert_wire(&AgentRequest::Identity {}, "16");
@@ -495,6 +496,78 @@ fn play_haptic() {
     assert_wire(&HapticPulse::DampStateChange, "01");
 }
 
+/// The overlay long-polls the action indicator by generation; it carries the
+/// action as the Actions Ring presents a slot, and the configured locale.
+#[test]
+fn action_feedback() {
+    assert_wire(&AgentRequest::ObserveActionFeedback { since: 4 }, "3c04");
+    assert_wire(
+        &ActionFeedbackObservation {
+            generation: 2,
+            shown: Some(ActionRingPresentation {
+                label: "Voice input".into(),
+                literal: true,
+                icon: ActionRingIcon::Keyboard,
+                template: None,
+            }),
+            language: Some("uk".into()),
+        },
+        "02010b566f69636520696e7075740107000102756b",
+    );
+    assert_wire(
+        &ActionFeedbackObservation {
+            generation: 3,
+            shown: None,
+            language: None,
+        },
+        "030000",
+    );
+}
+
+/// The overlay long-polls the gesture hint by generation; it carries each
+/// gesture's action as the Actions Ring presents a slot, and the locale.
+#[test]
+fn gesture_hint() {
+    assert_wire(&AgentRequest::ObserveGestureHint { since: 4 }, "3d04");
+    assert_wire(
+        &GestureHintObservation {
+            generation: 2,
+            shown: Some(GestureHint {
+                gestures: BTreeMap::from([
+                    (
+                        GestureDirection::Click,
+                        ActionRingPresentation {
+                            label: "Copy".into(),
+                            literal: false,
+                            icon: ActionRingIcon::Copy,
+                            template: None,
+                        },
+                    ),
+                    (
+                        GestureDirection::Up,
+                        ActionRingPresentation {
+                            label: "Voice input".into(),
+                            literal: true,
+                            icon: ActionRingIcon::Keyboard,
+                            template: None,
+                        },
+                    ),
+                ]),
+            }),
+            language: Some("uk".into()),
+        },
+        "020102000b566f69636520696e7075740107000404436f70790002000102756b",
+    );
+    assert_wire(
+        &GestureHintObservation {
+            generation: 3,
+            shown: None,
+            language: None,
+        },
+        "030000",
+    );
+}
+
 #[test]
 fn switch_host() {
     assert_wire(
@@ -517,6 +590,21 @@ fn key_combo_modifier_bits() {
     assert_wire(&combo("Super+L"), "100f");
     assert_wire(&combo("Insert"), "0049");
     assert_wire(&combo("PrintScreen"), "0046");
+}
+
+/// A custom shortcut crosses the wire as its variant index, the chord's
+/// modifier bits and key, then its optional name. The name is part of the
+/// payload in both forms, so an unnamed shortcut still carries the `None` tag.
+#[test]
+fn custom_shortcut_payload() {
+    use openlogi_core::binding::{Action, CustomShortcut, ShortcutLabel};
+    let shortcut = |text: &str| text.parse::<CustomShortcut>().expect("valid chord");
+    assert_wire(&Action::CustomShortcut(shortcut("Cmd+L")), "2c010f00");
+    let label = ShortcutLabel::try_new("Lock").expect("valid label");
+    assert_wire(
+        &Action::CustomShortcut(shortcut("Cmd+L").with_label(Some(label))),
+        "2c010f01044c6f636b",
+    );
 }
 
 /// A bare-modifier hold crosses the wire as its variant index and one byte of
@@ -573,19 +661,21 @@ fn action_ring_types() {
     assert_wire(
         &ActionRingInvocation {
             session_id: 42,
-            slots: BTreeMap::from([(
-                ActionRingSlot::Top,
-                ActionRingPresentation {
+            items: vec![ActionRingNode {
+                presentation: ActionRingPresentation {
                     label: "Cut".to_string(),
                     literal: false,
                     icon: ActionRingIcon::Keyboard,
+                    template: None,
                 },
-            )]),
+                image: None,
+                children: None,
+            }],
             language: Some("fr".to_string()),
             size: ActionRingSize::Large,
         },
         // The size is one trailing byte after the locale.
-        "2a01000343757400070102667202",
+        "2a010343757400070000000102667202",
     );
     // The literal flag is one byte between label and icon.
     assert_wire(
@@ -593,13 +683,26 @@ fn action_ring_types() {
             label: "Cut".to_string(),
             literal: true,
             icon: ActionRingIcon::Keyboard,
+            template: None,
         },
-        "034375740107",
+        "03437574010700",
     );
     assert_wire(&ActionRingSize::Small, "00");
     assert_wire(&ActionRingSize::Large, "02");
-    assert_wire(&ActionRingSlot::Top, "00");
-    assert_wire(&ActionRingSlot::TopLeft, "07");
+    // A folder carries its items after its picture.
+    assert_wire(
+        &ActionRingNode {
+            presentation: ActionRingPresentation {
+                label: String::new(),
+                literal: true,
+                icon: ActionRingIcon::Folder,
+                template: None,
+            },
+            image: Some("a".to_string()),
+            children: Some(Vec::new()),
+        },
+        "000129000101610100",
+    );
     assert_wire(&ActionRingIcon::Keyboard, "07");
     assert_wire(
         &RingObservation {
@@ -1592,4 +1695,33 @@ fn timed_macro_action_and_wheel_buttons() {
 fn saved_macro_action() {
     use openlogi_core::binding::Action;
     assert_wire(&Action::SavedMacro("Greet".into()), "42054772656574");
+}
+
+/// `Action::ShowNamedActionsRing` is appended after `Action::GamepadButton`
+/// and carries only the named ring's name.
+#[test]
+fn show_named_actions_ring_action() {
+    use openlogi_core::binding::Action;
+    assert_wire(
+        &Action::ShowNamedActionsRing("Media".into()),
+        "44054d65646961",
+    );
+}
+
+/// A label with an argument carries its catalog template, so the overlay
+/// renders it in the user's language.
+#[test]
+fn action_ring_presentation_template() {
+    assert_wire(
+        &ActionRingPresentation {
+            label: "DPI Preset 2".to_string(),
+            literal: false,
+            icon: ActionRingIcon::Keyboard,
+            template: Some(openlogi_core::binding::LabelTemplate {
+                key: "pointer.dpi_preset".to_string(),
+                args: vec![("index".to_string(), "2".to_string())],
+            }),
+        },
+        "0c44504920507265736574203200070112706f696e7465722e6470695f7072657365740105696e6465780132",
+    );
 }

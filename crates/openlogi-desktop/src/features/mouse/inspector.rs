@@ -15,7 +15,8 @@ use gpui_kit::component::{
     input::InputState, scroll::ScrollableElement as _, v_flex,
 };
 use openlogi_core::binding::{
-    Action, ButtonId, GamingLayout, GestureDirection, default_binding, default_binding_on,
+    Action, ButtonId, CustomShortcut, GamingLayout, GestureDirection, ShortcutLabel,
+    default_binding, default_binding_on,
 };
 use openlogi_core::config::GestureHaptics;
 
@@ -25,8 +26,9 @@ use super::hotspots::MouseControlId;
 use super::thumbwheel::{ThumbwheelDirection, ThumbwheelPreset, custom_pair_label};
 use super::view::MouseModelView;
 use crate::features::binding_editor::{
-    ActionOffer, GESTURE_BUTTON_ICON, MacroEditor, PickFn, action_icon_path, action_rows_with,
-    application_editor, command_editor, editor_section, gesture_direction_icon, saved_macro_names,
+    ActionOffer, GESTURE_BUTTON_ICON, MacroEditor, PickFn, ShortcutError, action_icon_path,
+    action_rows_with, application_editor, command_editor, editor_section, gesture_direction_icon,
+    saved_macro_names,
 };
 use crate::state::AppState;
 use crate::ui::action::localized_action_label;
@@ -69,6 +71,8 @@ pub(super) struct ActionPickerContext<'a> {
     pub open: bool,
     pub search: &'a Entity<InputState>,
     pub shortcut_input: &'a Entity<InputState>,
+    /// The custom shortcut's optional name, offered for a tapped chord.
+    pub shortcut_label_input: &'a Entity<InputState>,
     pub application_input: &'a Entity<InputState>,
     pub command_input: &'a Entity<InputState>,
     /// The timed-macro editor. `None` for a second action library on the
@@ -97,19 +101,6 @@ pub(super) struct InvalidDrafts {
     pub command: bool,
 }
 
-/// Why the custom shortcut editor shows an error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ShortcutError {
-    /// The typed text, or the recorded key, is not a chord a shortcut can
-    /// send.
-    Unrecognized,
-    /// Record saw Shift with a digit or symbol key, which it cannot record
-    /// (see [`Recording::ShiftedSymbol`]). Typing the chord still works.
-    ///
-    /// [`Recording::ShiftedSymbol`]: crate::features::binding_editor::Recording::ShiftedSymbol
-    ShiftedSymbol,
-}
-
 /// Whether the custom shortcut editor records a tapped or a held chord.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ShortcutMode {
@@ -119,9 +110,15 @@ pub(super) enum ShortcutMode {
 }
 
 impl ShortcutMode {
-    fn action(self, combo: openlogi_core::binding::KeyCombo) -> Action {
+    /// The action Add commits. Only a tapped chord is a custom shortcut, so
+    /// only it carries the name; a held chord has no name to show.
+    fn action(
+        self,
+        combo: openlogi_core::binding::KeyCombo,
+        label: Option<ShortcutLabel>,
+    ) -> Action {
         match self {
-            Self::Tap => Action::CustomShortcut(combo),
+            Self::Tap => Action::CustomShortcut(CustomShortcut::new(combo).with_label(label)),
             Self::Hold => Action::HoldShortcut(combo),
         }
     }
@@ -366,6 +363,7 @@ fn button_inspector(
                     extra: &extra,
                     hidden: &hidden,
                     saved_macros: &[],
+                    folding: None,
                 },
                 release,
                 &on_pick,
@@ -537,6 +535,7 @@ fn inherited_gesture_inspector(
                     extra: data.extra_actions,
                     hidden: data.hidden_actions,
                     saved_macros: &[],
+                    folding: None,
                 },
                 Release::Delivered,
                 &on_pick,
@@ -626,6 +625,7 @@ fn gesture_inspector(
                     extra: &[],
                     hidden: data.hidden_actions,
                     saved_macros: &[],
+                    folding: None,
                 },
                 Release::Delivered,
                 &on_pick,
@@ -790,6 +790,7 @@ fn thumbwheel_inspector(
             tr!("common.preset"),
             current_icon,
             current_label,
+            None,
             picker,
             pal,
         ))
@@ -920,6 +921,7 @@ fn thumbwheel_tap_section(
                     extra: &[],
                     hidden: data.hidden_actions,
                     saved_macros: &[],
+                    folding: None,
                 },
                 Release::None,
                 &on_pick_tap,
@@ -1012,6 +1014,7 @@ fn thumbwheel_custom_editor(
                 extra: &extra,
                 hidden: data.hidden_actions,
                 saved_macros: &[],
+                folding: None,
             },
             Release::None,
             &on_pick,
@@ -1046,6 +1049,10 @@ fn current_action_card(
         tr!("actions.current_action"),
         action_icon_path(action),
         localized_action_label(action),
+        match action {
+            Action::CustomShortcut(shortcut) => Some(shortcut.clone()),
+            _ => None,
+        },
         picker,
         pal,
     )
@@ -1057,6 +1064,7 @@ fn gesture_summary_card(picker: ActionPickerContext<'_>, pal: Palette) -> impl I
         tr!("actions.current_action"),
         GESTURE_BUTTON_ICON,
         tr!("actions.five_directions"),
+        None,
         picker,
         pal,
     )
@@ -1067,6 +1075,7 @@ fn selection_card(
     caption: gpui::SharedString,
     icon: &'static str,
     value: gpui::SharedString,
+    seed: Option<CustomShortcut>,
     picker: ActionPickerContext<'_>,
     pal: Palette,
 ) -> impl IntoElement {
@@ -1130,6 +1139,11 @@ fn selection_card(
         .on_click(move |_, window, cx| {
             view.update(cx, |model, cx| {
                 toggle(model, window, cx, opening);
+                // Reopening a named shortcut starts from what it already is,
+                // so renaming it doesn't mean retyping the chord.
+                if let Some(shortcut) = seed.as_ref().filter(|_| opening) {
+                    model.seed_custom_shortcut(shortcut, window, cx);
+                }
                 cx.notify();
             });
         })
@@ -1318,6 +1332,7 @@ fn custom_shortcut_editor(
     pal: Palette,
 ) -> impl IntoElement {
     let input = picker.shortcut_input;
+    let label_input = picker.shortcut_label_input;
     // Without a release a held chord could only be tapped, so only Tap is offered.
     let mode = match release {
         Release::Delivered => picker.shortcut_mode,
@@ -1326,6 +1341,7 @@ fn custom_shortcut_editor(
     let recording = picker.shortcut_recording;
     let view = picker.view;
     let submit_input = input.clone();
+    let submit_label = label_input.clone();
     let on_pick = on_pick.clone();
     let record_view = view.clone();
     let view = view.clone();
@@ -1385,11 +1401,27 @@ fn custom_shortcut_editor(
                         .label(tr!("common.add"))
                         .on_click(move |_, window, cx| {
                             let shortcut = submit_input.read(cx).value().to_string();
-                            match shortcut.parse::<openlogi_core::binding::KeyCombo>() {
-                                Ok(combo) => (on_pick)(mode.action(combo), window, cx),
-                                Err(_) => view.update(cx, |view, cx| {
+                            let label = match mode {
+                                ShortcutMode::Tap => {
+                                    ShortcutLabel::parse_optional(&submit_label.read(cx).value())
+                                }
+                                ShortcutMode::Hold => Ok(None),
+                            };
+                            let parsed = shortcut
+                                .parse::<openlogi_core::binding::KeyCombo>()
+                                .map_err(|_| ShortcutError::Unrecognized)
+                                .and_then(|combo| {
+                                    label
+                                        .map(|label| (combo, label))
+                                        .map_err(|_| ShortcutError::InvalidName)
+                                });
+                            match parsed {
+                                Ok((combo, label)) => {
+                                    (on_pick)(mode.action(combo, label), window, cx);
+                                }
+                                Err(error) => view.update(cx, |view, cx| {
                                     view.edit_picker_drafts(|drafts| {
-                                        drafts.invalid.shortcut = Some(ShortcutError::Unrecognized);
+                                        drafts.invalid.shortcut = Some(error);
                                     });
                                     cx.notify();
                                 }),
@@ -1397,6 +1429,13 @@ fn custom_shortcut_editor(
                         }),
                 ),
         )
+        .when(mode == ShortcutMode::Tap, |editor| {
+            editor.child(
+                div()
+                    .debug_selector(move || format!("{id_prefix}-custom-shortcut-name"))
+                    .child(control_input(label_input).cleanable(true)),
+            )
+        })
         .when(recording, |editor| {
             editor.child(
                 div()
@@ -1412,12 +1451,7 @@ fn custom_shortcut_editor(
                     .debug_selector(move || format!("{id_prefix}-custom-shortcut-error"))
                     .text_caption()
                     .text_color(pal.text_danger)
-                    .child(match error {
-                        ShortcutError::Unrecognized => {
-                            tr!("action_ring.custom_action_invalid_input")
-                        }
-                        ShortcutError::ShiftedSymbol => tr!("actions.shifted_symbol_unrecordable"),
-                    }),
+                    .child(error.message()),
             )
         })
 }
@@ -1468,6 +1502,27 @@ fn gesture_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tapped chord keeps the name typed beside it; a held chord is not a
+    /// custom shortcut and has nowhere to keep one.
+    #[test]
+    fn only_a_tapped_shortcut_carries_its_name() {
+        let combo: openlogi_core::binding::KeyCombo = "Alt+Shift+F".parse().expect("valid chord");
+        let name = ShortcutLabel::try_new("Voice input").expect("valid name");
+
+        let Action::CustomShortcut(tapped) =
+            ShortcutMode::Tap.action(combo.clone(), Some(name.clone()))
+        else {
+            panic!("Tap commits a custom shortcut");
+        };
+        assert_eq!(tapped.combo(), &combo);
+        assert_eq!(tapped.label(), Some(&name));
+
+        assert_eq!(
+            ShortcutMode::Hold.action(combo.clone(), Some(name)),
+            Action::HoldShortcut(combo)
+        );
+    }
 
     #[test]
     fn default_profile_offers_gestures_for_every_supported_button() {

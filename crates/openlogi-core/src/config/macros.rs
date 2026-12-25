@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use super::{Config, KeyTrigger};
 use crate::binding::{
-    Action, ActionRingLayout, ActionRingSlot, Binding, ButtonId, KeyMacro, RingAction,
+    Action, ActionRingItem, ActionRingLayout, ActionRingPath, Binding, ButtonId, KeyMacro,
+    RingAction,
 };
 
 /// Longest name a saved macro may have, in characters.
@@ -40,8 +41,14 @@ pub enum MacroUseControl {
     Button(ButtonId),
     /// A button while G-Shift is held.
     GShift(ButtonId),
-    /// A slot of the device's Actions Ring.
-    RingSlot(ActionRingSlot),
+    /// An item of one of the device's Actions Rings (`ring = None` is the main
+    /// ring; `Some(name)` is a named ring).
+    RingSlot {
+        /// Named ring, or `None` for the device's main ring.
+        ring: Option<String>,
+        /// Path of the item inside that ring (entering any folders).
+        path: ActionRingPath,
+    },
     /// A key in the device-independent `[keyboard]` map.
     Key(KeyTrigger),
 }
@@ -79,19 +86,45 @@ fn rewrite_map<K: Ord>(map: &mut BTreeMap<K, Action>, from: &str, to: Option<&st
     }
 }
 
-/// [`rewrite_map`] for a ring layout, keeping a renamed slot's icon and label.
+fn collect_ring_macro_paths(
+    items: &[ActionRingItem],
+    prefix: &mut Vec<u16>,
+    name: &str,
+    out: &mut Vec<ActionRingPath>,
+) {
+    for (index, item) in items.iter().enumerate() {
+        let Ok(index) = u16::try_from(index) else {
+            break;
+        };
+        prefix.push(index);
+        if item.action().is_some_and(|action| names(action, name)) {
+            out.push(prefix.clone());
+        } else if let Some(children) = item.children() {
+            collect_ring_macro_paths(children, prefix, name, out);
+        }
+        prefix.pop();
+    }
+}
+
+/// [`rewrite_map`] for a ring layout (including nested folders), keeping a
+/// renamed item's icon, image, and label.
 fn rewrite_ring(layout: &mut ActionRingLayout, from: &str, to: Option<&str>) {
-    let slots: Vec<ActionRingSlot> = layout
-        .slots
-        .iter()
-        .filter(|(_, entry)| names(entry.action(), from))
-        .map(|(slot, _)| *slot)
-        .collect();
-    for slot in slots {
-        // A saved macro is always a valid ring action, so `ok()` only ever
-        // yields `None` for a deletion.
-        let action = to.and_then(|to| RingAction::new(saved(to)).ok());
-        layout.set_action(slot, action);
+    let mut paths = Vec::new();
+    collect_ring_macro_paths(&layout.items, &mut Vec::new(), from, &mut paths);
+    match to {
+        Some(to) => {
+            if let Ok(action) = RingAction::new(saved(to)) {
+                for path in paths {
+                    layout.set_action(&path, action.clone());
+                }
+            }
+        }
+        None => {
+            // Remove deepest/highest indices first so earlier paths stay valid.
+            for path in paths.into_iter().rev() {
+                layout.remove(&path);
+            }
+        }
     }
 }
 
@@ -226,13 +259,30 @@ impl Config {
                 }
             }
             let ring = &device.action_ring;
-            let layouts = std::iter::once((None, &ring.default))
-                .chain(ring.per_app.iter().map(|(app, layout)| (Some(app), layout)));
-            for (app, layout) in layouts {
-                for (slot, entry) in &layout.slots {
-                    if names(entry.action(), name) {
-                        add(app, MacroUseControl::RingSlot(*slot));
-                    }
+            let main_layouts = std::iter::once((None, None, &ring.default)).chain(
+                ring.per_app
+                    .iter()
+                    .map(|(app, layout)| (None, Some(app), layout)),
+            );
+            let named_layouts = ring.rings.iter().flat_map(|(ring_name, named)| {
+                std::iter::once((Some(ring_name.as_str()), None, &named.default)).chain(
+                    named
+                        .per_app
+                        .iter()
+                        .map(move |(app, layout)| (Some(ring_name.as_str()), Some(app), layout)),
+                )
+            });
+            for (ring_name, app, layout) in main_layouts.chain(named_layouts) {
+                let mut paths = Vec::new();
+                collect_ring_macro_paths(&layout.items, &mut Vec::new(), name, &mut paths);
+                for path in paths {
+                    add(
+                        app,
+                        MacroUseControl::RingSlot {
+                            ring: ring_name.map(str::to_owned),
+                            path,
+                        },
+                    );
                 }
             }
         }
@@ -282,6 +332,12 @@ impl Config {
             rewrite_ring(&mut device.action_ring.default, from, to);
             for layout in device.action_ring.per_app.values_mut() {
                 rewrite_ring(layout, from, to);
+            }
+            for named in device.action_ring.rings.values_mut() {
+                rewrite_ring(&mut named.default, from, to);
+                for layout in named.per_app.values_mut() {
+                    rewrite_ring(layout, from, to);
+                }
             }
         }
         rewrite_map(&mut self.keyboard.bindings, from, to);

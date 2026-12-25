@@ -15,7 +15,9 @@ use gpui_kit::component::{
     input::{InputEvent, InputState},
     v_flex,
 };
-use openlogi_core::binding::{Action, ButtonId, GamingButtons, GamingLayout, GestureDirection};
+use openlogi_core::binding::{
+    Action, ButtonId, CustomShortcut, GamingButtons, GamingLayout, GestureDirection,
+};
 use openlogi_core::config::GestureHaptics;
 
 use super::editor_mode::{EditorMode, PickerDrafts, Selection};
@@ -25,13 +27,13 @@ use super::geometry::{
     asset_hotspots_for_png, fallback_hotspots, labels_fit, labels_from_hotspots, side_view_width,
 };
 use super::hotspots::{Hotspot, MOUSE_MODEL_SIZE, MouseControlId};
-use super::inspector::{
-    ActionPickerContext, BindingInspectorData, ShortcutError, binding_inspector,
-};
+use super::inspector::{ActionPickerContext, BindingInspectorData, binding_inspector};
 use super::leader_lines::{Geometry as LeaderGeometry, Label, paint as paint_leader_lines};
 use super::thumbwheel::ThumbwheelDirection;
 use crate::app::{glow_canvas, keyboard_glow};
-use crate::features::binding_editor::{MacroEditor, Recording, RecordsShortcut, ShortcutRecorder};
+use crate::features::binding_editor::{
+    MacroEditor, Recording, RecordsShortcut, ShortcutError, ShortcutRecorder,
+};
 use crate::features::keyboard::editors::{PowerUserKind, text_editor_placeholder};
 use crate::features::profiles::{profile_canvas_status, profile_name};
 use crate::services::assets::{GlowGeometry, ResolvedAsset};
@@ -108,8 +110,9 @@ struct MouseWorkspaceData<'a> {
     gesture_haptics: Option<GestureHaptics>,
     editing_app: Option<String>,
     overridden: Option<&'a BTreeMap<ButtonId, Action>>,
-    /// Actions the picker offers beyond the catalog.
-    extra_actions: &'static [Action],
+    /// Actions the picker offers beyond the catalog: the held actions, and
+    /// one per named Actions Ring of the device.
+    extra_actions: Vec<Action>,
     /// Catalog actions the picker leaves out.
     hidden_actions: &'static [Action],
 }
@@ -152,7 +155,19 @@ impl<'a> MouseWorkspaceData<'a> {
             extra_actions: held_actions(
                 state.current_gaming_layout().is_some()
                     && state.binding_layer() == BindingLayer::Normal,
-            ),
+            )
+            .iter()
+            .cloned()
+            .chain(
+                state
+                    .current_record()
+                    .is_none_or(crate::app::offers_actions_ring)
+                    .then(|| state.current_action_ring().rings.into_keys())
+                    .into_iter()
+                    .flatten()
+                    .map(Action::ShowNamedActionsRing),
+            )
+            .collect(),
             hidden_actions: if state
                 .current_record()
                 .is_none_or(crate::app::offers_actions_ring)
@@ -183,7 +198,7 @@ impl<'a> MouseWorkspaceData<'a> {
             gesture_haptics: None,
             editing_app: None,
             overridden: None,
-            extra_actions: &[],
+            extra_actions: Vec::new(),
             hidden_actions: &[],
         }
     }
@@ -216,6 +231,7 @@ pub struct MouseModelView {
     mode: EditorMode,
     action_search: Entity<InputState>,
     pub(super) custom_shortcut_input: Entity<InputState>,
+    pub(super) custom_shortcut_label_input: Entity<InputState>,
     pub(super) custom_application_input: Entity<InputState>,
     pub(super) custom_command_input: Entity<InputState>,
     /// The picker's timed-macro editor, which owns its own draft text.
@@ -241,7 +257,7 @@ impl MouseModelView {
         .detach();
         let custom_shortcut_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr!("action_ring.shortcut_e_g_cmd_plus_shift_plus_p"))
+                .placeholder(crate::features::binding_editor::shortcut_placeholder())
         });
         cx.subscribe(&custom_shortcut_input, |view, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -249,6 +265,19 @@ impl MouseModelView {
                 cx.notify();
             }
         })
+        .detach();
+        let custom_shortcut_label_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr!("action_ring.shortcut_name_optional"))
+        });
+        cx.subscribe(
+            &custom_shortcut_label_input,
+            |view, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.edit_picker_drafts(|drafts| drafts.invalid.shortcut = None);
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         let custom_application_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -295,6 +324,7 @@ impl MouseModelView {
             mode: EditorMode::Idle,
             action_search,
             custom_shortcut_input,
+            custom_shortcut_label_input,
             custom_application_input,
             custom_command_input,
             macro_editor,
@@ -323,6 +353,7 @@ impl MouseModelView {
         for input in [
             &self.action_search,
             &self.custom_shortcut_input,
+            &self.custom_shortcut_label_input,
             &self.custom_application_input,
             &self.custom_command_input,
         ] {
@@ -367,6 +398,24 @@ impl MouseModelView {
             Action::Macro(key_macro) => Some(key_macro.source().to_string()),
             _ => None,
         }
+    }
+
+    /// Fill the custom-shortcut drafts with `shortcut`'s chord and name, so
+    /// the picker opened on it edits it rather than starting blank.
+    pub(super) fn seed_custom_shortcut(
+        &mut self,
+        shortcut: &CustomShortcut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chord = shortcut.combo().rendered_label();
+        let name = shortcut
+            .label()
+            .map_or_else(String::new, |label| label.as_ref().to_owned());
+        self.custom_shortcut_input
+            .update(cx, |input, cx| input.set_value(chord, window, cx));
+        self.custom_shortcut_label_input
+            .update(cx, |input, cx| input.set_value(name, window, cx));
     }
 
     /// Close the action picker, ending any recording. Callers must
@@ -472,6 +521,7 @@ impl MouseModelView {
             open: self.mode.tap_disclosed(),
             search: &self.action_search,
             shortcut_input: &self.custom_shortcut_input,
+            shortcut_label_input: &self.custom_shortcut_label_input,
             application_input: &self.custom_application_input,
             command_input: &self.custom_command_input,
             macro_editor: Some(&self.macro_editor),
@@ -584,7 +634,13 @@ impl MouseModelView {
         );
         crate::ui::components::localize_placeholder(
             &self.custom_shortcut_input,
-            tr!("action_ring.shortcut_e_g_cmd_plus_shift_plus_p"),
+            crate::features::binding_editor::shortcut_placeholder(),
+            window,
+            cx,
+        );
+        crate::ui::components::localize_placeholder(
+            &self.custom_shortcut_label_input,
+            tr!("action_ring.shortcut_name_optional"),
             window,
             cx,
         );
@@ -743,7 +799,7 @@ impl Render for MouseModelView {
                 editing_app: editing_app.as_deref(),
                 overridden,
                 press_force: PressForce::of(force_sensing.as_ref(), self.press_force()),
-                extra_actions,
+                extra_actions: &extra_actions,
                 hidden_actions,
             },
             self.action_picker_context(&view),

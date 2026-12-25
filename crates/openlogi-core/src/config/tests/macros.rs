@@ -2,8 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::binding::{
-    Action, ActionRingSlot, Binding, ButtonId, GestureDirection, KeyMacro, LongPressBinding,
-    RingAction,
+    Action, Binding, ButtonId, GestureDirection, KeyMacro, LongPressBinding, RingAction,
 };
 use crate::config::{KeyTrigger, MacroLibraryError, MacroUse, MacroUseControl};
 
@@ -48,8 +47,8 @@ fn bound_everywhere() -> Config {
     config.set_keyboard_binding(trigger(), Some(saved("Greet")));
     let device = config.devices.get_mut(DEVICE).expect("device entry");
     device.action_ring.default.set_action(
-        ActionRingSlot::Top,
-        Some(RingAction::new(saved("Greet")).expect("a saved macro is a ring action")),
+        &[0],
+        RingAction::new(saved("Greet")).expect("a saved macro is a ring action"),
     );
     config
 }
@@ -84,7 +83,10 @@ fn every_place_a_saved_macro_is_bound_is_listed_once() {
         on_device(MacroUseControl::Button(ButtonId::Forward)),
         on_device(MacroUseControl::Button(ButtonId::GestureButton)),
         on_device(MacroUseControl::GShift(ButtonId::Back)),
-        on_device(MacroUseControl::RingSlot(ActionRingSlot::Top)),
+        on_device(MacroUseControl::RingSlot {
+            ring: None,
+            path: vec![0],
+        }),
         MacroUse {
             device: Some(DEVICE.to_string()),
             app: Some(APP.to_string()),
@@ -173,8 +175,9 @@ fn deleting_a_saved_macro_unbinds_everything_that_played_it() {
         !device
             .action_ring
             .default
-            .slots
-            .contains_key(&ActionRingSlot::Top)
+            .items
+            .iter()
+            .any(|item| item.action() == Some(&saved("Greet")))
     );
     assert!(config.keyboard_bindings().is_empty());
 
@@ -270,7 +273,10 @@ fn optional_macros_preserve_schema_compatibility() {
     plain.set_binding(DEVICE, ButtonId::Back, Binding::Single(Action::Copy));
     plain.save_to_path(&path).expect("save");
     let written = std::fs::read_to_string(&path).expect("read");
-    assert!(written.contains("schema_version = 12"), "{written}");
+    assert!(
+        written.contains(&format!("schema_version = {SCHEMA_VERSION}")),
+        "{written}"
+    );
     assert!(!written.contains("macros"), "{written}");
     assert!(!written.contains("Macro"), "{written}");
 
@@ -287,5 +293,5 @@ fn optional_macros_preserve_schema_compatibility() {
     .expect("write");
     let loaded = Config::load_from_path(&path).expect("a v11 file with macros loads");
     assert_eq!(loaded.saved_macros()["Greet"].source(), "tap H");
-    assert_eq!(write_and_read(&loaded).schema_version, 12);
+    assert_eq!(write_and_read(&loaded).schema_version, SCHEMA_VERSION);
 }

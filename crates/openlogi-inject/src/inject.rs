@@ -513,7 +513,7 @@ pub fn tap_under_held_modifiers(combo: &KeyCombo) {
             macos::tap_under_held_modifiers(combo);
         }
         _ => {
-            execute(&Action::CustomShortcut(combo.clone()));
+            execute(&Action::CustomShortcut(combo.clone().into()));
         }
     }
 }
