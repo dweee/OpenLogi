@@ -6,7 +6,9 @@ use gpui::{
 use tracing::warn;
 
 use crate::notice::{bottom_centre, notice_window_options};
-use crate::ring::{Placement, clamp_window_origin, ring_window_options};
+use crate::ring::{
+    Geometry, Placement, clamp_window_origin, label_margin_bounds, ring_window_options,
+};
 
 /// Captured placement for one invocation, before its windows are opened.
 pub(crate) struct RingPlacement {
@@ -20,8 +22,8 @@ impl RingPlacement {
         clippy::unnecessary_wraps,
         reason = "the Windows placement capture is fallible"
     )]
-    /// Where to open a ring whose window is `edge` across.
-    pub(crate) fn capture(cx: &mut gpui::App, edge: Pixels) -> anyhow::Result<Self> {
+    /// Where to open a ring drawn at `geometry`.
+    pub(crate) fn capture(cx: &mut gpui::App, geometry: Geometry) -> anyhow::Result<Self> {
         if on_wayland() {
             let displays = cx.displays();
             if !displays.is_empty() {
@@ -53,7 +55,7 @@ impl RingPlacement {
             }
             warn!("no displays reported; falling back to a positioned Actions Ring window");
         }
-        let positioned = positioned_window(cx, edge);
+        let positioned = positioned_window(cx, geometry);
         Ok(Self {
             alternatives: vec![vec![(positioned.options, Placement::Window)]],
             #[cfg(target_os = "macos")]
@@ -251,19 +253,23 @@ struct PositionedRing {
     cocoa_frame: Option<CocoaRect>,
 }
 
-fn positioned_window(cx: &gpui::App, edge: Pixels) -> PositionedRing {
-    ring_on(&cursor_screen(cx), edge)
+fn positioned_window(cx: &gpui::App, geometry: Geometry) -> PositionedRing {
+    ring_on(&cursor_screen(cx), geometry)
 }
 
-fn ring_on(screen: &CursorScreen, edge: Pixels) -> PositionedRing {
-    let size = Size::new(edge, edge);
+fn ring_on(screen: &CursorScreen, geometry: Geometry) -> PositionedRing {
+    let size = Size::new(px(geometry.window), px(geometry.window));
     let center = screen
         .cursor
         .or_else(|| screen.bounds.map(|bounds| bounds.center()))
         .unwrap_or_default();
     let desired_origin = point(center.x - size.width / 2.0, center.y - size.height / 2.0);
     let origin = screen.bounds.map_or(desired_origin, |display_bounds| {
-        clamp_window_origin(desired_origin, size, display_bounds)
+        clamp_window_origin(
+            desired_origin,
+            size,
+            label_margin_bounds(display_bounds, geometry.label_margin()),
+        )
     });
     let local_bounds = Bounds::new(origin, size);
     #[cfg(target_os = "macos")]
@@ -472,8 +478,8 @@ mod tests {
     #[test]
     fn an_x11_ring_opens_under_the_pointer_on_a_scaled_screen() {
         // #2833: at 200% the 3840x2160 root is a 1920x1080 GPUI display. The
-        // pointer at root (1920, 1080) is GPUI's (960, 540), so a 200 px ring
-        // opens at (860, 440). Unscaled, it clamps to the corner (1720, 880).
+        // pointer at root (1920, 1080) is GPUI's (960, 540), so a 360 px medium
+        // ring opens at (780, 360). Unscaled, it clamps toward the lower-right.
         let display = (
             DisplayId::from(1),
             Bounds::new(Point::default(), Size::new(px(1920.0), px(1080.0))),
@@ -488,12 +494,15 @@ mod tests {
             vec![display],
             Some(display),
         );
-        let ring = ring_on(&screen, px(200.0));
+        let ring = ring_on(
+            &screen,
+            Geometry::of(openlogi_core::binding::ActionRingSize::Medium),
+        );
         assert_eq!(
             ring.options.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
-                point(px(860.0), px(440.0)),
-                Size::new(px(200.0), px(200.0)),
+                point(px(780.0), px(360.0)),
+                Size::new(px(360.0), px(360.0)),
             )))
         );
         assert_eq!(ring.options.display_id, Some(DisplayId::from(1)));
