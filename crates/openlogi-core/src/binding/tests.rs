@@ -403,6 +403,7 @@ fn persisted_name(action: Action) -> String {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn persisted_action_variant_names_are_stable() {
     let mut actions = Action::catalog();
     actions.extend([

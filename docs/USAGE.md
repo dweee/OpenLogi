@@ -127,7 +127,7 @@ openlogi api report-rate --device "$DEVICE_ID"
 openlogi api report-rate --device "$DEVICE_ID" --set 1000 --save
 openlogi api easy-switch --device "$DEVICE_ID"
 openlogi api easy-switch --device "$DEVICE_ID" --channel 2 --name "Work laptop"
-openlogi api haptic --device "$DEVICE_ID" --waveform confirm
+openlogi haptic --device "$DEVICE_ID" play confirm
 ```
 
 Run `openlogi api reload` after editing `config.toml` outside OpenLogi to ask
@@ -249,10 +249,11 @@ Not every readable setting has an inventory flag; a setting read can return
 descriptor and null battery. Cameras are not part of this agent inventory API.
 The response excludes pairing passkeys, application history, and model serials.
 
-`haptic` plays one pulse now and saves nothing, so `--save` fails with
-`invalid_value`. A device without measured haptic feedback, or one that does
-not advertise the waveform, returns `unsupported_feature`. The pulse plays as
-with `openlogi haptic play`, described below.
+`api haptic` notifies the sole online haptic device and saves nothing. A
+device without measured haptic feedback, more than one online haptic device,
+or a busy ring/notification returns the matching `device_unavailable`,
+`ambiguous_device`, or `device_busy` error. To target a specific device and
+waveform, use `openlogi haptic play`, described below.
 
 ### Immediate control and saved preferences
 
