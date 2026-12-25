@@ -19,6 +19,7 @@ use self::wheel::{ScrollScale, WheelAccumulators, WheelOutput, WheelRotation};
 use super::GestureOutputs;
 use crate::capture_plan::DispatchPlan;
 use crate::runtime::hook::SharedHookMaps;
+use crate::runtime::hook::wheel::{WheelNotches, turn_action, vertical_turn};
 use crate::runtime::{HidppSessionId, PointerPress, PressToken};
 use crate::wheel_zoom::{self, StepPace, WheelKeys, ZoomStep};
 
@@ -87,10 +88,65 @@ impl HeldPresses {
 /// rather than device prevents a replacement epoch from inheriting progress or
 /// having its state removed by a stale completion from the previous epoch.
 #[derive(Default)]
-struct SessionWheels(HashMap<HidppSessionId, WheelAccumulators>);
+struct SessionWheels(HashMap<HidppSessionId, WheelProgress>);
+
+/// What one session's wheels have turned so far.
+#[derive(Default)]
+struct WheelProgress {
+    thumb: WheelAccumulators,
+    main: MainWheel,
+}
+
+/// The diverted main wheel of one session.
+#[derive(Default)]
+struct MainWheel {
+    notches: WheelNotches,
+    /// Whether it scrolled and that has not been ended since, so easing or a
+    /// momentum glide may still be running.
+    scrolled: bool,
+}
+
+/// What one turn of a diverted main wheel does.
+#[derive(Debug, PartialEq)]
+enum MainWheelTurn<'a> {
+    /// The direction is not bound: scroll.
+    Scroll,
+    /// The direction is bound: run `action` once for each of `notches`, which
+    /// is zero while a notch is still incomplete.
+    Fire {
+        action: &'a Action,
+        notches: u32,
+        /// Scrolling from an earlier turn may still run, and must end.
+        ends_scroll: bool,
+    },
+}
+
+impl MainWheel {
+    /// Take a turn of `ticks` in `button`'s direction under its `binding`.
+    fn turn<'a>(
+        &mut self,
+        binding: Option<&'a Binding>,
+        button: ButtonId,
+        ticks: f64,
+        now: Instant,
+    ) -> MainWheelTurn<'a> {
+        let Some(action) = turn_action(binding, button) else {
+            // As in the hook: a turn that scrolls ends a notch begun in the
+            // other direction.
+            self.notches.clear();
+            self.scrolled = true;
+            return MainWheelTurn::Scroll;
+        };
+        MainWheelTurn::Fire {
+            action,
+            notches: self.notches.advance(button, ticks, now),
+            ends_scroll: self.scrolled,
+        }
+    }
+}
 
 impl SessionWheels {
-    fn for_session(&mut self, session: &HidppSessionId) -> &mut WheelAccumulators {
+    fn for_session(&mut self, session: &HidppSessionId) -> &mut WheelProgress {
         self.0.entry(session.clone()).or_default()
     }
 
@@ -295,8 +351,10 @@ impl InputDispatcher {
         }
     }
 
-    /// A diverted main wheel's report: zoom steps for its whole notches
-    /// while wheel zoom is engaged, else eased scrolling.
+    /// A diverted main wheel's report: run an action bound to its direction
+    /// once per whole notch, or post the scroll. A bound action wins over
+    /// smooth scrolling; wheel zoom and Accessibility Zoom keep the wheel's
+    /// native zoom behavior.
     fn dispatch_main_wheel(
         &mut self,
         session: &HidppSessionId,
@@ -306,18 +364,53 @@ impl InputDispatcher {
         arrived: Instant,
     ) {
         let natural = openlogi_inject::natural_scrolling();
+        let scroll = main_wheel_scroll(delta, per_notch, plan.invert_wheel, natural);
+        let zoom_engaged = wheel_zoom::engaged(plan.wheel_zoom, WheelKeys::now()).is_some();
+        if let Some((button, ticks)) = vertical_turn(scroll) {
+            let key = session.device_key();
+            let (binding, pointer) = self.binding_for(session, plan, button, false);
+            let binding = binding.filter(|_| {
+                !openlogi_inject::zoom_gesture_engaged() && !zoom_engaged
+            });
+            let turn = {
+                let wheel = &mut self.wheels.for_session(session).main;
+                match wheel.turn(binding, button, ticks, Instant::now()) {
+                    MainWheelTurn::Scroll => None,
+                    MainWheelTurn::Fire {
+                        action,
+                        notches,
+                        ends_scroll,
+                    } => Some((action.clone(), notches, ends_scroll)),
+                }
+            };
+            if let Some((action, notches, ends_scroll)) = turn {
+                let wheel = &mut self.wheels.for_session(session).main;
+                if ends_scroll && self.outputs.scroll.try_end_main_wheel_scroll(session) {
+                    wheel.scrolled = false;
+                }
+                if notches > 0 {
+                    debug!(key, ?button, action = %action.label(), notches, "main wheel → action");
+                }
+                for _ in 0..notches {
+                    self.outputs
+                        .actions
+                        .dispatch_pointer_action(&action, Some(key), pointer);
+                }
+                return;
+            }
+        }
+        // A glide still running from before the modifier went down would
+        // keep scrolling under the zoom.
         let notches = self.zoom_notches.entry(session.clone()).or_default();
         let Some(zoom) = wheel_zoom::engaged(plan.wheel_zoom, WheelKeys::now()) else {
             notches.reset();
             self.outputs.post_main_wheel_scroll(
                 session,
-                main_wheel_scroll(delta, per_notch, plan.invert_wheel, natural),
+                scroll,
                 plan.momentum.resolve(),
             );
             return;
         };
-        // A glide still running from before the modifier went down would
-        // keep scrolling under the zoom.
         self.outputs.scroll.cancel_hidpp_session(session);
         let notches = notches.add(delta, per_notch);
         // The way `main_wheel_scroll` would scroll these notches.
@@ -404,7 +497,7 @@ impl InputDispatcher {
         let button = rotation.button();
         let configuration = WheelConfiguration::for_plan(plan);
         let action = configuration.action(rotation);
-        let wheels = self.wheels.for_session(session);
+        let wheels = &mut self.wheels.for_session(session).thumb;
         match wheels.advance(
             rotation,
             action,

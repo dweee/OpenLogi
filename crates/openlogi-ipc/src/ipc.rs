@@ -200,7 +200,11 @@ pub use succession::Identity;
 ///      `AgentStatus::virtual_gamepads` appended — the mice whose virtual
 ///      gamepad the agent created. `Agent::play_haptic` and [`HapticPulse`]
 ///      appended — any client asks the agent to play one `0x19b0` waveform on
-///      a device, and hears how it went.
+///      a device, and hears how it went. `Action::Macro` appended — a timed
+///      keyboard macro, sent as its source text. `ButtonId::{WheelScrollUp,
+///      WheelScrollDown}` appended — one notch of the main wheel as a bindable
+///      control. `Action::SavedMacro` appended after `Action::Macro` — a macro
+///      from the config's `[macros]` library, sent as its name.
 pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the

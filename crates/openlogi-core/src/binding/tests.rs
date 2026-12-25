@@ -431,6 +431,7 @@ fn persisted_action_variant_names_are_stable() {
         ),
         Action::HoldModifier("Ctrl".parse().expect("valid modifier")),
         Action::GamepadButton(GamepadButton::A),
+        Action::Macro("tap A".parse().expect("valid macro")),
     ]);
     let mut actual: Vec<String> = actions.into_iter().map(persisted_name).collect();
     actual.sort();
@@ -457,6 +458,7 @@ fn persisted_action_variant_names_are_stable() {
         "LaunchpadShow",
         "LeftClick",
         "LockScreen",
+        "Macro",
         "MiddleClick",
         "MissionControl",
         "MouseBack",
@@ -1080,4 +1082,46 @@ fn a_key_shows_its_press_action_or_nothing_when_unbound() {
     for (binding, shown) in cases {
         assert_eq!(binding.key_action(), shown, "{binding:?}");
     }
+}
+
+/// A macro is stored as its text under the `Macro` key, and a binding to it
+/// is a one-shot script the sequencer plays.
+#[test]
+fn macro_round_trips_and_labels_and_classifies() {
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Wrapper {
+        binding: Action,
+    }
+
+    let source = "# Reload\ntap 4\nwait 100\ntap Up x4";
+    let key_macro: KeyMacro = source.parse().expect("valid macro");
+    let wrapper = Wrapper {
+        binding: Action::Macro(key_macro.clone()),
+    };
+    let encoded = toml::to_string(&wrapper).expect("action serializes");
+    assert!(
+        encoded.contains("Macro = "),
+        "unexpected encoding: {encoded}"
+    );
+    assert_eq!(
+        toml::from_str::<Wrapper>(&encoded).expect("action deserializes"),
+        wrapper
+    );
+    // A hand-edited config can use a multi-line string.
+    let by_hand = "[binding]\nMacro = \"\"\"\n# Reload\ntap 4\nwait 100\ntap Up x4\"\"\"\n";
+    assert_eq!(
+        toml::from_str::<Wrapper>(by_hand).expect("multi-line macro deserializes"),
+        wrapper
+    );
+    toml::from_str::<Wrapper>("binding = { Macro = \"hop A\" }")
+        .expect_err("an invalid macro must not load");
+
+    assert_eq!(wrapper.binding.label(), "Macro: Reload");
+    assert_eq!(wrapper.binding.translation_key(), None);
+    assert!(!wrapper.binding.is_held());
+    assert!(!Action::catalog().contains(&wrapper.binding));
+    assert_eq!(
+        wrapper.binding.effect(),
+        Effect::Script(Script::Macro(&key_macro))
+    );
 }

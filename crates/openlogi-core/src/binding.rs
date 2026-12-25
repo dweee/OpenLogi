@@ -22,6 +22,7 @@ mod gamepad;
 mod gaming;
 mod gesture;
 mod key_combo;
+mod key_macro;
 mod modifiers;
 mod shape;
 mod swipe;
@@ -50,6 +51,11 @@ pub use gaming::{
 };
 pub use gesture::GestureDirection;
 pub use key_combo::{KeyCombo, KeyComboParseError, KeyboardUsage, KeyboardUsageError};
+pub use key_macro::{
+    DEFAULT_DELAY as MACRO_DEFAULT_DELAY, DEFAULT_HOLD as MACRO_DEFAULT_HOLD, KeyEdge, KeyMacro,
+    MacroErrorKind, MacroKey, MacroKeyParseError, MacroParseError, MacroTimeline, MacroWriter,
+    RecordedEdge, TimedEdge,
+};
 pub use modifiers::{BareModifiers, BareModifiersParseError, Modifiers};
 pub use shape::recognize as recognize_shape;
 pub use swipe::{

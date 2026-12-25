@@ -6,6 +6,7 @@ use super::application_target::ApplicationTarget;
 use super::category::Category;
 use super::gamepad::GamepadButton;
 use super::key_combo::KeyCombo;
+use super::key_macro::KeyMacro;
 use super::modifiers::BareModifiers;
 
 /// What pressing a [`ButtonId`](crate::binding::ButtonId) should do.
@@ -265,6 +266,21 @@ pub enum Action {
     EasySwitchChannel2,
     /// Move the device to its third Easy-Switch channel.
     EasySwitchChannel3,
+    /// Play a timed keyboard macro: key presses, holds, releases and pauses
+    /// written in the macro text syntax (`docs/MACROS.md`). Unlike
+    /// [`Action::Workflow`], whose `PressKey` step is an instantaneous tap, a
+    /// macro controls how long each key is held and may hold one key across
+    /// other steps.
+    ///
+    /// The injector plays it off the caller's thread, and ignores a trigger
+    /// that arrives while a macro is still playing. Appended — variant order
+    /// is wire format.
+    Macro(KeyMacro),
+    /// Play the macro saved under this name in the config's `[macros]`
+    /// library. The binding stores only the name, so editing the saved macro
+    /// changes every binding that names it. A name the library no longer
+    /// holds plays nothing. Appended — variant order is wire format.
+    SavedMacro(String),
     /// Hold a button of the pressing mouse's virtual gamepad for the lifetime
     /// of the physical press, so games and the browser Gamepad API read the
     /// mouse button as a controller button.
@@ -436,6 +452,8 @@ macro_rules! derive_action_core {
                         None => format!("Tap {}", combo.rendered_key()),
                     },
                     Action::HoldModifier(mods) => format!("Hold {}", mods.rendered_label()),
+                    Action::Macro(key_macro) => key_macro.label(),
+                    Action::SavedMacro(name) => format!("Macro: {name}"),
                     Action::GamepadButton(button) => format!("Gamepad {}", button.name()),
                 }
             }
@@ -459,6 +477,8 @@ macro_rules! derive_action_core {
                     | Action::HoldShortcut(_)
                     | Action::TapKeyHoldingModifiers(_)
                     | Action::HoldModifier(_)
+                    | Action::Macro(_)
+                    | Action::SavedMacro(_)
                     | Action::GamepadButton(_) => None,
                 }
             }
@@ -490,7 +510,9 @@ macro_rules! derive_action_core {
                     | Action::Workflow(_)
                     | Action::HoldShortcut(_)
                     | Action::TapKeyHoldingModifiers(_)
-                    | Action::HoldModifier(_) => Category::Editing,
+                    | Action::HoldModifier(_)
+                    | Action::Macro(_)
+                    | Action::SavedMacro(_) => Category::Editing,
                     Action::SetDpiPreset(_) => Category::Dpi,
                     Action::OpenApplication(_) => Category::System,
                     Action::GamepadButton(_) => Category::Gamepad,
