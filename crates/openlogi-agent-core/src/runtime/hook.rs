@@ -27,8 +27,8 @@ use tracing::{debug, info, warn};
 use super::button::PressControl;
 use super::scroll::ScrollInputHandle;
 use super::{
-    ActionDispatchTarget, ActionDispatcher, PointerPress, PointerSelection, PressToken,
-    log_bound_action,
+    ActionDispatchTarget, ActionDispatcher, GestureHintLease, PointerPress, PointerSelection,
+    PressToken, log_bound_action,
 };
 use crate::event_monitor::SharedEventMonitor;
 use crate::flow::FlowInput;
@@ -169,17 +169,21 @@ struct GestureHold {
     started_at: Instant,
     press: PressToken,
     swipe: SwipeAccumulator,
+    /// The hold's gesture hint, ended when the first swipe commits or the
+    /// hold is dropped.
+    hint: Option<GestureHintLease>,
 }
 
 impl GestureHold {
     /// Hold the press the accepted lifecycle `Down` returned.
-    fn new(press: PressToken, now: Instant) -> Self {
+    fn new(press: PressToken, now: Instant, hint: Option<GestureHintLease>) -> Self {
         let mut swipe = SwipeAccumulator::default();
         swipe.begin();
         Self {
             started_at: now,
             press,
             swipe,
+            hint,
         }
     }
 
@@ -397,9 +401,10 @@ impl ButtonPresses {
                     PressPhase::HeldAsGesture { hold } => Some((button, hold)),
                     _ => None,
                 })?;
-        hold.swipe
-            .accumulate(dx, dy)
-            .map(|dir| (hold.press.clone(), button, dir))
+        let dir = hold.swipe.accumulate(dx, dy)?;
+        // A swipe that runs ends the hint: what it ran is what shows next.
+        hold.hint = None;
+        Some((hold.press.clone(), button, dir))
     }
 }
 
@@ -512,7 +517,8 @@ fn scroll_source_may_intercept(from_trackpad: bool, device: Option<&EventDevice>
 /// or writes a log line.
 #[derive(Debug, PartialEq)]
 enum QueuedAction {
-    /// A bound action. The control is carried only for the log line.
+    /// A bound action. The control picks the log line and keeps a key's
+    /// action off the action indicator.
     Bound(Action, ActionDispatchTarget, PressControl),
     /// One wheel-zoom step.
     Zoom(ZoomStep),
@@ -527,7 +533,9 @@ fn spawn_action_worker(dispatcher: ActionDispatcher) -> mpsc::SyncSender<QueuedA
                 match queued {
                     QueuedAction::Bound(action, target, control) => {
                         log_bound_action(&control, &action);
-                        dispatcher.executor.dispatch_to(&action, None, target);
+                        let _ = dispatcher
+                            .executor
+                            .dispatch_for(&control, &action, None, target);
                     }
                     QueuedAction::Zoom(step) => step.tap(),
                 }
@@ -602,9 +610,12 @@ fn handle_button(
         None => start_press(
             id,
             device,
-            binding,
-            is_gesture,
-            ActionDispatchTarget::for_pointer(pointer, capture_safari_pid),
+            PressOffer {
+                binding,
+                is_gesture,
+                target: ActionDispatchTarget::for_pointer(pointer, capture_safari_pid),
+            },
+            hooks,
             dispatcher,
         ),
     };
@@ -623,16 +634,38 @@ fn handle_button(
     disposition
 }
 
+/// What the hook knows of a press when it offers it to the runtime.
+struct PressOffer {
+    binding: Option<Binding>,
+    is_gesture: bool,
+    target: ActionDispatchTarget,
+}
+
+/// Ask for the gesture hint of `id`'s gestures, if the maps can be read
+/// without blocking the hook.
+fn gesture_hint(
+    id: ButtonId,
+    hooks: &SharedHookMaps,
+    dispatcher: &ActionDispatcher,
+) -> Option<GestureHintLease> {
+    let maps = hooks.try_read().ok()?;
+    dispatcher.start_gesture_hold(maps.gestures.get(&id)?)
+}
+
 /// Offer a press the hook may remap to the runtime, returning the phase it
 /// enters.
 fn start_press(
     id: ButtonId,
     device: Option<&EventDevice>,
-    binding: Option<Binding>,
-    is_gesture: bool,
-    target: ActionDispatchTarget,
+    press: PressOffer,
+    hooks: &SharedHookMaps,
     dispatcher: &ActionDispatcher,
 ) -> PressPhase {
+    let PressOffer {
+        binding,
+        is_gesture,
+        target,
+    } = press;
     if is_gesture {
         // A refused admission — a second gesture button, or the same button
         // from another device, pressed mid-hold — falls through to the
@@ -648,7 +681,7 @@ fn start_press(
                 return dispatcher
                     .try_hook_button_down(device, id, None, target)
                     .map_or(PressPhase::Passthrough, |press| PressPhase::HeldAsGesture {
-                        hold: GestureHold::new(press, now),
+                        hold: GestureHold::new(press, now, gesture_hint(id, hooks, dispatcher)),
                     });
             }
         }

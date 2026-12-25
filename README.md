@@ -174,6 +174,8 @@ Feature coverage depends on what each device reports; the app shows only the con
 | Flow handoff to another machine | ✓ | ✓ | X11; Wayland on compositors with the wlroots layer shell and xdg-output (sway, Hyprland, niri, river), where a configured edge's outermost pixel takes clicks and scrolling |
 | Zoom with a held modifier and the wheel | ✓ | — | — |
 | Haptic mouse as a virtual game controller, with rumble | ✓ (release builds) | — | ✓ |
+| Named custom shortcuts, and ring slots with your own name and icon | ✓ | ✓ | ✓ |
+| What a button or gesture ran, and a held gesture button's gestures, shown beside the pointer | ✓ | ✓ | ✓; on Wayland at the bottom of the screen |
 | Media keys | Native | Native | D-Bus MPRIS |
 | Window-manager actions (desktops, Mission Control, …) | Native | Native equivalents | GNOME, KDE (KWin), Hyprland; some macOS-only actions do nothing |
 | Menu-bar / tray icon | ✓ | ✓ | — |

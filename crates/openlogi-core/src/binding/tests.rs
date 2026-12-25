@@ -61,7 +61,7 @@ fn hold_shortcut_has_distinct_lifecycle_semantics() {
     assert_eq!(held.category(), Category::Editing);
     assert_eq!(held.held_chord(), Some((&combo, HeldKeys::WholeChord)));
     assert_matches!(held.effect(), Effect::HeldKey(actual) if actual == &combo);
-    assert_eq!(Action::CustomShortcut(combo).held_chord(), None);
+    assert_eq!(Action::CustomShortcut(combo.into()).held_chord(), None);
 }
 
 /// The switcher case the other two shortcut actions cannot express: the
@@ -403,7 +403,10 @@ fn persisted_name(action: Action) -> String {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive list of persisted Action variants"
+)]
 fn persisted_action_variant_names_are_stable() {
     let mut actions = Action::catalog();
     actions.extend([
@@ -792,7 +795,7 @@ fn power_user_and_device_side_actions_lower_to_the_expected_bucket() {
     let combo: KeyCombo = "Cmd+P"
         .parse()
         .unwrap_or_else(|error| panic!("valid shortcut failed: {error}"));
-    let custom_shortcut = Action::CustomShortcut(combo);
+    let custom_shortcut = Action::CustomShortcut(combo.into());
     assert_matches!(custom_shortcut.effect(), Effect::Key(_));
 
     let hold_shortcut = Action::HoldShortcut(

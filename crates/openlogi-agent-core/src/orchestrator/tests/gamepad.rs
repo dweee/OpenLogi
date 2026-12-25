@@ -70,7 +70,7 @@ fn multi_route_haptic_mouse_prefers_online_copy_for_ring_and_rumble() {
     orch.devices = vec![offline_bolt, online_bt];
 
     let session = orch
-        .action_ring_session(Some("mx4"))
+        .action_ring_session(Some("mx4"), None)
         .expect("default action_ring config enables the ring with haptics");
     assert_eq!(session.haptic_route, expected_route);
 
@@ -97,7 +97,7 @@ fn action_ring_session_omits_haptics_when_disabled_offline_or_unsupported() {
 
     for key in ["disabled", "offline", "motorless"] {
         let session = orch
-            .action_ring_session(Some(key))
+            .action_ring_session(Some(key), None)
             .expect("ring remains usable even without haptics");
         assert_eq!(
             session.haptic_route, None,

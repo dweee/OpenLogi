@@ -426,7 +426,10 @@ fn use_text(state: &AppState, row: &MacroUseRow) -> SharedString {
         MacroUseControl::GShift(button) => {
             tr!("macros.use_gshift", button => tr!(button.translation_key()).to_string())
         }
-        MacroUseControl::RingSlot(_) => tr!("macros.use_ring"),
+        MacroUseControl::RingSlot {
+            ring: Some(name), ..
+        } => tr!("action_ring.named_ring", name => name.clone()),
+        MacroUseControl::RingSlot { ring: None, .. } => tr!("macros.use_ring"),
         MacroUseControl::Key(trigger) => trigger.to_string().into(),
     };
     let device = row
