@@ -545,8 +545,8 @@ fn easy_switch_channel_actions() {
 #[test]
 fn gamepad_button_action() {
     use openlogi_core::binding::{Action, GamepadButton};
-    assert_wire(&Action::GamepadButton(GamepadButton::A), "4100");
-    assert_wire(&Action::GamepadButton(GamepadButton::DpadRight), "410f");
+    assert_wire(&Action::GamepadButton(GamepadButton::A), "4300");
+    assert_wire(&Action::GamepadButton(GamepadButton::DpadRight), "430f");
 }
 
 /// The Easy-Switch channel icons are unit variants appended after `Ban`, so
@@ -625,20 +625,20 @@ fn action_ring_types() {
         &AgentRequest::NotifyHaptic {
             pattern: HapticPattern::Single,
         },
-        "3a00",
+        "3b00",
     );
     assert_wire(
         &AgentRequest::NotifyHaptic {
             pattern: HapticPattern::Double,
         },
-        "3a01",
+        "3b01",
     );
-    assert_wire(&AgentResponse::NotifyHaptic(Ok(())), "3a00");
+    assert_wire(&AgentResponse::NotifyHaptic(Ok(())), "3b00");
     for (error, golden) in [
-        (HapticNotificationError::Unavailable, "3a0100"),
-        (HapticNotificationError::Ambiguous, "3a0101"),
-        (HapticNotificationError::Busy, "3a0102"),
-        (HapticNotificationError::Failed, "3a0103"),
+        (HapticNotificationError::Unavailable, "3b0100"),
+        (HapticNotificationError::Ambiguous, "3b0101"),
+        (HapticNotificationError::Busy, "3b0102"),
+        (HapticNotificationError::Failed, "3b0103"),
     ] {
         assert_wire(&AgentResponse::NotifyHaptic(Err(error)), golden);
     }

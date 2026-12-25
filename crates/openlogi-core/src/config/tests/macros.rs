@@ -270,7 +270,7 @@ fn optional_macros_preserve_schema_compatibility() {
     plain.set_binding(DEVICE, ButtonId::Back, Binding::Single(Action::Copy));
     plain.save_to_path(&path).expect("save");
     let written = std::fs::read_to_string(&path).expect("read");
-    assert!(written.contains("schema_version = 11"), "{written}");
+    assert!(written.contains("schema_version = 12"), "{written}");
     assert!(!written.contains("macros"), "{written}");
     assert!(!written.contains("Macro"), "{written}");
 
@@ -287,5 +287,5 @@ fn optional_macros_preserve_schema_compatibility() {
     .expect("write");
     let loaded = Config::load_from_path(&path).expect("a v11 file with macros loads");
     assert_eq!(loaded.saved_macros()["Greet"].source(), "tap H");
-    assert_eq!(write_and_read(&loaded).schema_version, 11);
+    assert_eq!(write_and_read(&loaded).schema_version, 12);
 }
