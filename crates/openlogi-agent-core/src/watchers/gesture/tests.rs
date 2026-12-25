@@ -1104,7 +1104,7 @@ impl GestureFixture {
         let session = session_id(7);
         let mut send = |input| {
             self.dispatcher
-                .dispatch(&session, plan, input, std::time::Instant::now())
+                .dispatch(&session, plan, input, std::time::Instant::now());
         };
         send(CapturedInput::ButtonDown(button));
         for &direction in directions {

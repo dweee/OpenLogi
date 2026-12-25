@@ -50,3 +50,58 @@ fn each_switched_on_mouse_gets_a_pad_that_rumbles_it() {
     assert_eq!(rumble("motorless"), Some(None));
     assert_eq!(rumble("off"), None, "a mouse that never switched one on");
 }
+
+/// When a haptic mouse is paired on more than one route (for example an
+/// offline Bolt slot sorting ahead of an online Bluetooth-direct connection),
+/// both the Actions Ring and virtual gamepad rumble must pick the online copy
+/// instead of silently dropping haptics.
+#[test]
+fn multi_route_haptic_mouse_prefers_online_copy_for_ring_and_rumble() {
+    let mut config = Config::default();
+    config.set_virtual_gamepad("mx4", true);
+    let mut orch = orchestrator(config);
+    let offline_bolt = haptic(dev("mx4", 2, false));
+    let mut online_bt = haptic(dev("mx4", DIRECT_DEVICE_INDEX, true));
+    online_bt.route = Some(DeviceRoute::Direct {
+        vendor_id: 0x046d,
+        product_id: 0xb042,
+    });
+    let expected_route = online_bt.route.clone();
+    orch.devices = vec![offline_bolt, online_bt];
+
+    let session = orch
+        .action_ring_session(Some("mx4"))
+        .expect("default action_ring config enables the ring with haptics");
+    assert_eq!(session.haptic_route, expected_route);
+
+    if VIRTUAL_GAMEPAD_SUPPORTED {
+        let plans = orch.gamepad_plans();
+        let rumble = plans
+            .iter()
+            .find(|plan| plan.device_key == "mx4")
+            .map(|plan| plan.rumble.clone());
+        assert_eq!(rumble, Some(expected_route));
+    }
+}
+
+#[test]
+fn action_ring_session_omits_haptics_when_disabled_offline_or_unsupported() {
+    let mut config = Config::default();
+    config.set_action_ring_haptics("disabled", false);
+    let mut orch = orchestrator(config);
+    orch.devices = vec![
+        haptic(dev("disabled", 1, true)),
+        haptic(dev("offline", 2, false)),
+        dev("motorless", 3, true),
+    ];
+
+    for key in ["disabled", "offline", "motorless"] {
+        let session = orch
+            .action_ring_session(Some(key))
+            .expect("ring remains usable even without haptics");
+        assert_eq!(
+            session.haptic_route, None,
+            "device {key} must not play haptics"
+        );
+    }
+}

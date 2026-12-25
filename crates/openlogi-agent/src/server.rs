@@ -947,7 +947,15 @@ async fn play_within_budget(
             return Err(out_of_time());
         };
         match tokio::time::timeout(remaining, play_once(shared, route, waveform)).await {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(())) => {
+                debug!(
+                    interaction,
+                    ?waveform,
+                    attempt,
+                    "Actions Ring haptic played"
+                );
+                return Ok(());
+            }
             Ok(Err(error)) if !is_worth_retrying(&error) => {
                 // Nothing was sent, and every hover asks again: no warning.
                 debug!(%error, interaction, "Actions Ring haptic skipped");
