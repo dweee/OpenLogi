@@ -630,16 +630,28 @@ async fn unsealed_rom_is_inspection_only_and_user_crc_checks_remain_strict() {
     ));
     assert_eq!(rom.profile.name().as_deref(), Some("Default"));
     for sector in [0, 1, 0x100, 0x102, 0x201] {
-        assert!(read(sector).await.is_err());
+        assert!(
+            matches!(read(sector).await, Err(OnboardProfileWriteError::UnknownFactorySector(s)) if s == sector)
+        );
     }
     for sector in [1, 0x101] {
-        assert!(read_onboard_profile_on(&shared, sector).await.is_err());
+        assert!(matches!(
+            read_onboard_profile_on(&shared, sector).await,
+            Err(OnboardProfileWriteError::Format(
+                Format3Error::CrcMismatch { .. }
+            ))
+        ));
     }
     {
         let mut flash = state.lock().unwrap();
         flash.sectors.get_mut(&0x101).unwrap()[FORMAT3_CRC_OFFSET] = 0x01;
     }
-    assert!(read(0x101).await.is_err());
+    assert!(matches!(
+        read(0x101).await,
+        Err(OnboardProfileWriteError::Format(
+            Format3Error::CrcMismatch { .. }
+        ))
+    ));
     let flash = state.lock().unwrap();
     assert!(flash.written_sectors.is_empty());
     assert!(flash.mode_switches.is_empty());
