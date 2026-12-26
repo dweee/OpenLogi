@@ -91,11 +91,11 @@ pub use litra::{
     read_state as read_litra_state, watch as watch_litra,
 };
 pub use onboard::{
-    ButtonDescriptor, Format3Error, MIN_BATTERY_FOR_RADIO_SAVE, OnboardProfileSector,
-    OnboardProfileWriteError, OnboardProfileWriteOptions, OnboardProfileWriteOutcome,
-    OnboardProfilesInfo, crc16_ccitt, get_onboard, get_onboard_on, read_onboard_profile,
-    read_onboard_profile_on, special_code, write_onboard_profile_verified,
-    write_onboard_profile_verified_on,
+    ButtonDescriptor, FactoryProfileInspection, Format3Error, MIN_BATTERY_FOR_RADIO_SAVE,
+    OnboardProfileSector, OnboardProfileWriteError, OnboardProfileWriteOptions,
+    OnboardProfileWriteOutcome, OnboardProfilesInfo, crc16_ccitt, get_onboard, get_onboard_on,
+    inspect_factory_profile, read_onboard_profile, read_onboard_profile_on, special_code,
+    write_onboard_profile_verified, write_onboard_profile_verified_on,
 };
 pub use openlogi_core::hid::{DisableKeysMask, DisableKeysState};
 pub use openlogi_core::hid::{

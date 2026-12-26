@@ -392,6 +392,15 @@ pub struct OnboardProfileSector {
     pub preserved_tail: [u8; TAIL_PRESERVED_LEN],
 }
 
+/// Read-only factory profile information, never a verified backup.
+#[derive(Debug)]
+pub struct FactoryProfileInspection {
+    /// Factory fields decoded for display.
+    pub profile: OnboardProfileSector,
+    /// False when the ROM trailer is 0xffff instead of a matching checksum.
+    pub crc_verified: bool,
+}
+
 impl OnboardProfileSector {
     /// Constructs a stock Logitech G604 LIGHTSPEED format-3 profile
     /// (1000 Hz, 400/800(default)/1600/3200 DPI, 400 DPI shift, factory button
@@ -442,7 +451,27 @@ impl OnboardProfileSector {
     /// Decodes and CRC-checks a 255-byte format-3 profile sector.
     pub fn decode(bytes: &[u8]) -> Result<Self, Format3Error> {
         verify_sector_crc(bytes)?;
+        Self::decode_fields(bytes)
+    }
 
+    /// Inspect factory ROM only. Some G604 factory images end in 0xffff
+    /// instead of a checksum. Never use this for user profiles or backups.
+    pub fn inspect_factory(bytes: &[u8]) -> Result<FactoryProfileInspection, Format3Error> {
+        let crc_verified = match verify_sector_crc(bytes) {
+            Ok(()) => true,
+            Err(Format3Error::CrcMismatch { actual: 0xffff, .. }) => false,
+            Err(error) => return Err(error),
+        };
+        let profile = Self::decode_fields(bytes)?;
+        profile.validate()?;
+        Ok(FactoryProfileInspection {
+            profile,
+            crc_verified,
+        })
+    }
+
+    // Both callers have checked the complete sector length.
+    fn decode_fields(bytes: &[u8]) -> Result<Self, Format3Error> {
         let report_interval_ms = bytes[0x00];
         let default_dpi_index = bytes[0x01];
         let shifted_dpi_index = bytes[0x02];
