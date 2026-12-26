@@ -345,6 +345,14 @@ Stable error codes: `agent_unavailable`, `handshake_failed`, `version_mismatch`,
 `config_reload_failed`, and `config_reload_unknown`. A protocol mismatch requires matching
 OpenLogi CLI and agent builds; it never triggers direct-hardware fallback.
 
+## Wheel adjustment in the Actions Ring
+
+Point at a volume or mute item and turn the wheel to adjust volume without
+closing the ring. Over a tab or track item, scroll up for previous and down
+for next. Vertical and horizontal scrolling items also work as dials.
+Releasing a held trigger after an adjustment closes the ring without
+running the item again. Move to another item to choose it normally.
+
 ## Haptic feedback
 
 `openlogi haptic play` buzzes a mouse with HID++ haptic feedback (`0x19b0`),

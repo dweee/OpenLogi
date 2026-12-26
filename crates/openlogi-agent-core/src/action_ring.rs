@@ -108,6 +108,8 @@ struct Session {
     /// Every item the overlay may highlight, folders included.
     hoverable: std::collections::BTreeSet<ActionRingPath>,
     hovered: Option<ActionRingPath>,
+    // Releasing the trigger after turning a dial must not add another step.
+    adjusted: bool,
     /// The trigger that opened this ring has not been released yet.
     trigger_held: bool,
     opened_at: Instant,
@@ -215,6 +217,7 @@ impl ActionRingManager {
             actions,
             hoverable,
             hovered: None,
+            adjusted: false,
             trigger_held: true,
             opened_at: Instant::now(),
         });
@@ -305,6 +308,7 @@ impl ActionRingManager {
         if session.hovered.as_ref() == Some(&path) {
             return Ok(None);
         }
+        session.adjusted = false;
         session.hovered = Some(path);
         Ok(Some(ActionRingHover {
             haptic_route: session.haptic_route.clone(),
@@ -318,6 +322,47 @@ impl ActionRingManager {
         self.expire_and_publish(&mut state);
         state.active_session(session_id)?.hovered = None;
         Ok(())
+    }
+
+    /// Turn a dial without consuming the session. The overlay sends only
+    /// direction and path; executable actions come from the session snapshot.
+    pub fn adjust(
+        &self,
+        session_id: u64,
+        path: ActionRingPath,
+        up: bool,
+    ) -> Result<Option<ActionRingActivation>, ActionRingCommandError> {
+        let mut state = self.state();
+        self.expire_and_publish(&mut state);
+        let session = state.active_session(session_id)?;
+        if !session.hoverable.contains(&path) {
+            return Err(ActionRingCommandError::SlotEmpty);
+        }
+        // A wheel event can supersede a queued hover on the overlay link.
+        let action = session.actions.get(&path);
+        let pair = match action {
+            Some(Action::VolumeUp | Action::VolumeDown | Action::MuteVolume) => {
+                Some((Action::VolumeUp, Action::VolumeDown))
+            }
+            Some(Action::NextTab | Action::PrevTab) => Some((Action::PrevTab, Action::NextTab)),
+            Some(Action::NextTrack | Action::PrevTrack) => {
+                Some((Action::PrevTrack, Action::NextTrack))
+            }
+            Some(Action::ScrollUp | Action::ScrollDown) => {
+                Some((Action::ScrollUp, Action::ScrollDown))
+            }
+            Some(Action::HorizontalScrollLeft | Action::HorizontalScrollRight) => {
+                Some((Action::HorizontalScrollLeft, Action::HorizontalScrollRight))
+            }
+            _ => None,
+        };
+        session.hovered = Some(path);
+        session.adjusted = pair.is_some();
+        Ok(pair.map(|(positive, negative)| ActionRingActivation {
+            device_key: session.device_key.clone(),
+            action: if up { positive } else { negative },
+            haptic_route: session.haptic_route.clone(),
+        }))
     }
 
     /// Consume a session and return the snapshotted action at `path`.
@@ -361,7 +406,7 @@ impl ActionRingManager {
         };
         self.publish(&state);
         let session_id = session.invocation.session_id;
-        let hovered = session.hovered.clone();
+        let hovered = session.hovered.clone().filter(|_| !session.adjusted);
         match hovered.and_then(|path| session.activate(&path)) {
             Some(activation) => ActionRingRelease::Activated {
                 session_id,
@@ -550,6 +595,50 @@ mod tests {
         let top = &invocation.items[0].presentation;
         assert_eq!(top.label, "Copy");
         assert!(top.literal);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_adjustments_keep_the_ring_open_and_release_adds_no_step() {
+        let manager = ActionRingManager::default();
+        let mut spec = spec();
+        spec.layout
+            .set_action(&[0], RingAction::new(Action::MuteVolume).unwrap());
+        let id = manager.begin(spec).session_id;
+        for (up, expected) in [(true, Action::VolumeUp), (false, Action::VolumeDown)] {
+            let step = manager.adjust(id, vec![0], up).unwrap().unwrap();
+            assert_eq!(step.action, expected);
+            assert_eq!(step.device_key, "mouse-a");
+            assert!(manager.is_showing());
+        }
+        tokio::time::advance(HOLD_TO_CHOOSE).await;
+        assert!(matches!(
+            manager.release(),
+            ActionRingRelease::Cancelled { .. }
+        ));
+        assert!(matches!(
+            manager.adjust(id, vec![0], true),
+            Err(ActionRingCommandError::SessionNotFound)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wheel_over_cut_does_not_dispatch_or_block_a_later_selection() {
+        let manager = ActionRingManager::default();
+        let mut spec = spec();
+        spec.layout
+            .set_action(&[1], RingAction::new(Action::NextTab).unwrap());
+        let id = manager.begin(spec).session_id;
+        assert!(manager.adjust(id, vec![0], true).unwrap().is_none());
+        assert_eq!(
+            manager.adjust(id, vec![1], true).unwrap().unwrap().action,
+            Action::PrevTab
+        );
+        manager.hover(id, vec![0]).unwrap();
+        tokio::time::advance(HOLD_TO_CHOOSE).await;
+        let ActionRingRelease::Activated { activation, .. } = manager.release() else {
+            panic!("selection lost")
+        };
+        assert_eq!(activation.action, Action::Cut);
     }
 
     #[test]
