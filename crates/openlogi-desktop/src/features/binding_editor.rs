@@ -245,7 +245,7 @@ pub(crate) fn action_rows_with(
     if !saved.is_empty() {
         sections.push(action_section(
             id_prefix,
-            saved_label,
+            editor_section(saved_label, pal),
             saved,
             current,
             on_pick,
@@ -295,47 +295,9 @@ pub(crate) fn action_rows_with(
             pal,
         );
         let actions = if open { actions } else { Vec::new() };
-        sections.push(v_flex().child(header).children(actions.into_iter().map(
-            |(action_key, action)| {
-                let selected = current == Some(&action);
-                let label = localized_action_label(&action);
-                let accessible_label = label.clone();
-                let icon_path = action_icon_path(&action);
-                let on_pick = on_pick.clone();
-                MenuRow::new((id_prefix, action_key))
-                    .debug_selector(|| format!("{id_prefix}-{action:?}"))
-                    .selected(selected)
-                    .role(Role::MenuItem)
-                    .aria_label(accessible_label)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                svg()
-                                    .path(icon_path)
-                                    .size_4()
-                                    .flex_none()
-                                    .text_color(pal.text_muted),
-                            )
-                            .child(div().child(label)),
-                    )
-                    .when(selected, |row| {
-                        row.child(
-                            div()
-                                .debug_selector(|| format!("{id_prefix}-{action:?}-check"))
-                                .flex_none()
-                                .size_3()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size_3()
-                                        .text_color(rgb(ACCENT_BLUE)),
-                                ),
-                        )
-                    })
-                    .on_click(move |_event, window, cx| (on_pick)(action.clone(), window, cx))
-            },
-        )));
+        sections.push(action_section(
+            id_prefix, header, actions, current, on_pick, pal,
+        ));
     }
     sections
 }
@@ -344,14 +306,14 @@ pub(crate) fn action_rows_with(
 /// that identifies its row.
 fn action_section(
     id_prefix: &'static str,
-    heading: impl Into<gpui::SharedString>,
+    header: impl IntoElement,
     actions: Vec<(usize, Action)>,
     current: Option<&Action>,
     on_pick: &PickFn,
     pal: Palette,
 ) -> gpui::Div {
     v_flex()
-        .child(editor_section(heading, pal))
+        .child(header)
         .children(actions.into_iter().map(|(action_key, action)| {
             let selected = current == Some(&action);
             let label = localized_action_label(&action);

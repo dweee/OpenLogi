@@ -1,6 +1,7 @@
 //! Implements the `OnboardProfiles` feature (ID `0x8100`).
 //!
-//! Reverse-engineered (libratbag), checked on a G502 LIGHTSPEED. Never writes flash.
+//! Reverse-engineered (libratbag / PeriHub) and verified on G502 LIGHTSPEED
+//! and G604 LIGHTSPEED (receiver and Bluetooth LE).
 
 use std::num::NonZeroU8;
 
@@ -9,15 +10,24 @@ use openlogi_hidpp_derive::Feature;
 
 use crate::{feature::FeatureEndpoint, protocol::v20::Hidpp20Error};
 
+pub mod format3;
+
 const FN_GET_INFO: u8 = 0;
 const FN_SET_MODE: u8 = 1;
 const FN_GET_MODE: u8 = 2;
 const FN_SET_CURRENT_PROFILE: u8 = 3;
 const FN_GET_CURRENT_PROFILE: u8 = 4;
 const FN_MEMORY_READ: u8 = 5;
+const FN_MEMORY_ADDR_WRITE: u8 = 6;
+const FN_MEMORY_WRITE: u8 = 7;
+const FN_MEMORY_WRITE_END: u8 = 8;
+const FN_GET_CURRENT_DPI_INDEX: u8 = 0x0b;
+const FN_SET_CURRENT_DPI_INDEX: u8 = 0x0c;
 
-const USER_DIRECTORY_SECTOR: u16 = 0x0000;
-const ROM_DIRECTORY_SECTOR: u16 = 0x0100;
+/// User profile directory flash sector.
+pub const USER_DIRECTORY_SECTOR: u16 = 0x0000;
+/// Read-only factory (ROM) directory flash sector.
+pub const ROM_DIRECTORY_SECTOR: u16 = 0x0100;
 const READ_CHUNK: u16 = 16;
 // UTF-16LE name in profile formats 2–5.
 const NAME_OFFSET: u16 = 0xa0;
@@ -64,6 +74,27 @@ pub struct OnboardProfilesInfo {
     pub sector_count: u8,
     /// Size of one sector in bytes.
     pub sector_size: u16,
+    /// Mechanical layout bitfield (byte 9): bits `0..=1` = 2 indicates
+    /// G-Shift support; bits `2..=3` = 2 indicates DPI Shift support.
+    pub mechanical_layout: u8,
+    /// Miscellaneous capability/transport flags (byte 10).
+    pub various_info: u8,
+}
+
+impl OnboardProfilesInfo {
+    /// Whether the device advertises hardware G-Shift support in
+    /// [`Self::mechanical_layout`].
+    #[must_use]
+    pub const fn has_gshift(&self) -> bool {
+        (self.mechanical_layout & 0x03) == 2
+    }
+
+    /// Whether the device advertises hardware DPI Shift support in
+    /// [`Self::mechanical_layout`].
+    #[must_use]
+    pub const fn has_dpi_shift(&self) -> bool {
+        ((self.mechanical_layout >> 2) & 0x03) == 2
+    }
 }
 
 /// One entry of the profile directory.
@@ -138,6 +169,100 @@ impl OnboardProfilesFeature {
             .extend_payload())
     }
 
+    /// Reads an entire `sector_size`-byte sector in 16-byte chunks.
+    ///
+    /// Clamps the final read offset to `sector_size - 16` (for example `0xef`
+    /// on 255-byte G604 sectors, where `0xf0` fails with `InvalidArgument`)
+    /// and discards the overlapping leading bytes.
+    pub async fn read_sector(
+        &self,
+        sector: u16,
+        sector_size: u16,
+    ) -> Result<Vec<u8>, Hidpp20Error> {
+        if sector_size < READ_CHUNK {
+            return Err(Hidpp20Error::UnsupportedResponse);
+        }
+        let target_len = usize::from(sector_size);
+        let mut out = Vec::with_capacity(target_len);
+        let mut pos: u16 = 0;
+        while pos < sector_size {
+            let read_offset = if pos.saturating_add(READ_CHUNK) > sector_size {
+                sector_size - READ_CHUNK
+            } else {
+                pos
+            };
+            let chunk = self.read_memory(sector, read_offset).await?;
+            let overlap = usize::from(pos - read_offset);
+            out.extend_from_slice(&chunk[overlap..]);
+            pos = read_offset + READ_CHUNK;
+        }
+        Ok(out)
+    }
+
+    /// Opens a sequential flash write to `sector` at `offset` for `length`
+    /// bytes (function `6`, `memoryAddrWrite`).
+    ///
+    /// On G604 (`sector_size = 255`), `offset` must be `0` and `length` must be
+    /// exactly `255` (`256` is rejected with `InvalidArgument`).
+    pub async fn memory_addr_write(
+        &self,
+        sector: u16,
+        offset: u16,
+        length: u16,
+    ) -> Result<(), Hidpp20Error> {
+        let [sector_hi, sector_lo] = sector.to_be_bytes();
+        let [offset_hi, offset_lo] = offset.to_be_bytes();
+        let [len_hi, len_lo] = length.to_be_bytes();
+        let mut args = [0u8; 16];
+        args[..6].copy_from_slice(&[sector_hi, sector_lo, offset_hi, offset_lo, len_hi, len_lo]);
+        self.endpoint
+            .call_long_write_through(FN_MEMORY_ADDR_WRITE, args)
+            .await?;
+        Ok(())
+    }
+
+    /// Appends 16 bytes to the open flash write stream (function `7`,
+    /// `memoryWrite`).
+    ///
+    /// Single-shot and never auto-retried: the firmware advances its write
+    /// pointer on every accepted frame, so re-sending after a timeout would
+    /// shift the remaining sector data.
+    pub async fn memory_write(&self, data: [u8; 16]) -> Result<(), Hidpp20Error> {
+        self.endpoint
+            .call_long_write_through(FN_MEMORY_WRITE, data)
+            .await?;
+        Ok(())
+    }
+
+    /// Commits the open flash write stream (function `8`, `memoryWriteEnd`).
+    ///
+    /// Widens automatically to a long report on BLE long-only channels.
+    pub async fn memory_write_end(&self) -> Result<(), Hidpp20Error> {
+        self.endpoint
+            .call_write_through(FN_MEMORY_WRITE_END, [0; 3])
+            .await?;
+        Ok(())
+    }
+
+    /// Reads the active profile's 0-based DPI level index (function `0x0b`).
+    pub async fn get_current_dpi_index(&self) -> Result<u8, Hidpp20Error> {
+        let payload = self
+            .endpoint
+            .call(FN_GET_CURRENT_DPI_INDEX, [0; 3])
+            .await?
+            .extend_payload();
+        Ok(payload[0])
+    }
+
+    /// Selects the active profile's 0-based DPI level index in RAM (function
+    /// `0x0c`).
+    pub async fn set_current_dpi_index(&self, index: u8) -> Result<(), Hidpp20Error> {
+        self.endpoint
+            .call(FN_SET_CURRENT_DPI_INDEX, [index, 0, 0])
+            .await?;
+        Ok(())
+    }
+
     /// Reads the user directory, or the factory one if blank.
     pub async fn read_directory(
         &self,
@@ -196,6 +321,8 @@ fn info_from_payload(payload: &[u8; 16]) -> OnboardProfilesInfo {
         button_count: payload[5],
         sector_count: payload[6],
         sector_size: u16::from_be_bytes([payload[7], payload[8]]),
+        mechanical_layout: payload[9],
+        various_info: payload[10],
     }
 }
 
@@ -247,6 +374,10 @@ mod tests {
         assert_eq!(info.profile_count, 5);
         assert_eq!(info.button_count, 11);
         assert_eq!(info.sector_size, 255);
+        assert_eq!(info.mechanical_layout, 0x0a);
+        assert_eq!(info.various_info, 0x04);
+        assert!(info.has_gshift());
+        assert!(info.has_dpi_shift());
     }
 
     #[test]
@@ -304,5 +435,124 @@ mod tests {
         assert_eq!(name_from_bytes(&encode("Stock")), Some("Stock".into()));
         assert_eq!(name_from_bytes(&encode(UNNAMED_PLACEHOLDER)), None);
         assert_eq!(name_from_bytes(&[0xff; NAME_LEN]), None);
+    }
+
+    #[test]
+    fn read_sector_255_clamps_final_offset_to_0xef() {
+        use std::sync::Arc;
+
+        use crate::{
+            channel::mock::{MockRawHidChannel, channel_with_reader},
+            feature::CreatableFeature,
+            nibble::U4,
+            protocol::v20::{Message, MessageHeader},
+        };
+
+        let sector_bytes: Vec<u8> = (0u8..255).collect();
+        futures::executor::block_on(async {
+            let (raw, handle) = MockRawHidChannel::new();
+            let channel = Arc::new(channel_with_reader(raw).await);
+            let feature = OnboardProfilesFeature::new(channel, 0x01, 0x09);
+
+            // Queue the 16 expected chunk responses (offsets 0x00, 0x10, ..., 0xe0, 0xef).
+            let expected_offsets: Vec<u16> = (0..15).map(|i| i * 16).chain([0x00ef]).collect();
+            for &offset in &expected_offsets {
+                let start = usize::from(offset);
+                let mut payload = [0u8; 16];
+                payload.copy_from_slice(&sector_bytes[start..start + 16]);
+                let header = MessageHeader {
+                    device_index: 0x01,
+                    feature_index: 0x09,
+                    function_id: U4::from_lo(FN_MEMORY_READ),
+                    software_id: U4::from_lo(1),
+                };
+                handle.queue_response(Message::Long(header, payload).into());
+            }
+
+            let read = feature
+                .read_sector(0x0001, 255)
+                .await
+                .expect("255-byte sector read succeeds");
+            assert_eq!(read, sector_bytes);
+
+            let reports = handle.written_reports();
+            assert_eq!(reports.len(), 16);
+            let observed_offsets: Vec<u16> = reports
+                .iter()
+                .map(|req| {
+                    assert_eq!(req[0], 0x11);
+                    assert_eq!(req[2], 0x09);
+                    assert_eq!(req[3] >> 4, FN_MEMORY_READ);
+                    assert_eq!(u16::from_be_bytes([req[4], req[5]]), 0x0001);
+                    u16::from_be_bytes([req[6], req[7]])
+                })
+                .collect();
+            assert_eq!(observed_offsets, expected_offsets);
+            assert!(!observed_offsets.contains(&0x00f0));
+        });
+    }
+
+    #[test]
+    fn write_and_dpi_index_functions_frame_expected_wire_bytes() {
+        use std::sync::Arc;
+
+        use crate::{
+            channel::mock::{MockRawHidChannel, channel_with_reader},
+            feature::CreatableFeature,
+            nibble::U4,
+            protocol::v20::{Message, MessageHeader},
+        };
+
+        let hdr = |func: u8| MessageHeader {
+            device_index: 0x01,
+            feature_index: 0x09,
+            function_id: U4::from_lo(func),
+            software_id: U4::from_lo(1),
+        };
+
+        futures::executor::block_on(async {
+            let (raw, handle) = MockRawHidChannel::new();
+            let channel = Arc::new(channel_with_reader(raw).await);
+            let feature = OnboardProfilesFeature::new(channel, 0x01, 0x09);
+
+            handle.queue_response(Message::Long(hdr(FN_MEMORY_ADDR_WRITE), [0; 16]).into());
+            handle.queue_response(Message::Long(hdr(FN_MEMORY_WRITE), [0; 16]).into());
+            handle.queue_response(Message::Short(hdr(FN_MEMORY_WRITE_END), [0; 3]).into());
+            handle.queue_response(Message::Short(hdr(FN_GET_CURRENT_DPI_INDEX), [2, 0, 0]).into());
+            handle.queue_response(Message::Short(hdr(FN_SET_CURRENT_DPI_INDEX), [0; 3]).into());
+
+            feature
+                .memory_addr_write(1, 0, 255)
+                .await
+                .expect("addr_write ack");
+            let chunk = [0xaa; 16];
+            feature.memory_write(chunk).await.expect("memory_write ack");
+            feature
+                .memory_write_end()
+                .await
+                .expect("memory_write_end ack");
+            assert_eq!(
+                feature
+                    .get_current_dpi_index()
+                    .await
+                    .expect("get_current_dpi_index"),
+                2
+            );
+            feature
+                .set_current_dpi_index(3)
+                .await
+                .expect("set_current_dpi_index");
+
+            let reports = handle.written_reports();
+            assert_eq!(reports.len(), 5);
+            assert_eq!(reports[0][3] >> 4, FN_MEMORY_ADDR_WRITE);
+            assert_eq!(&reports[0][4..10], &[0x00, 0x01, 0x00, 0x00, 0x00, 0xff]);
+            assert_eq!(reports[1][3] >> 4, FN_MEMORY_WRITE);
+            assert_eq!(&reports[1][4..20], &chunk);
+            assert_eq!(reports[2][3] >> 4, FN_MEMORY_WRITE_END);
+            assert_eq!(reports[3][3] >> 4, FN_GET_CURRENT_DPI_INDEX);
+            assert_eq!(reports[4][3] >> 4, FN_SET_CURRENT_DPI_INDEX);
+            assert_eq!(reports[4][4], 3);
+        });
     }
 }

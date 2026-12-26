@@ -481,6 +481,14 @@ impl ReplayRawHidChannel {
         self
     }
 
+    /// Advertise only long (20-byte) HID++ reports, matching a Bluetooth LE
+    /// direct channel.
+    #[cfg(test)]
+    pub(crate) fn long_only(mut self) -> Self {
+        self.report_support = ReportSupport::LongOnly;
+        self
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn build_scripted(
         responder: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,

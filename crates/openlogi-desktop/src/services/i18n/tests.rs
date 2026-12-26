@@ -1,6 +1,6 @@
 use openlogi_core::binding::{
-    Action, ActionRingIcon, ButtonId, GamepadButton, GestureDirection, GridKey, KNOWN_CONTROLS,
-    KeyCombo,
+    Action, ActionRingIcon, ButtonId, G604_LIGHTSPEED, GamepadButton, GestureDirection, GridKey,
+    KNOWN_CONTROLS, KeyCombo,
 };
 
 use crate::features::mouse::thumbwheel::ThumbwheelPreset;
@@ -19,6 +19,8 @@ fn typed_translation_keys_resolve() {
 
     for b in ButtonId::ALL
         .into_iter()
+        .chain(ButtonId::G_BUTTONS)
+        .chain(G604_LIGHTSPEED.buttons())
         .chain(
             KNOWN_CONTROLS
                 .iter()
