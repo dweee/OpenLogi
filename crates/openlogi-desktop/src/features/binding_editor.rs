@@ -605,7 +605,7 @@ fn add_field_editor(
     let submit_input = input.clone();
     v_flex()
         .gap_1()
-        .child(header)
+        .child(editor_section(heading, pal))
         .child(
             h_flex()
                 .gap_2()
