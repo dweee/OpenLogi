@@ -67,10 +67,10 @@ pub use error::{HidppFeatureErrorKind, HidppOperation, WriteError};
 pub use fn_lock::{get_fn_lock, get_fn_lock_on, set_fn_lock, set_fn_lock_on};
 pub use force_sensing::{get_force_sensing_on, set_force_sensing_on};
 pub use haptic::{
-    HapticRestore, HapticRestoreOutcome, ensure_haptics_armed_on, play_haptic, play_haptic_on,
-    restore_haptics_on,
+    HapticInfo, HapticRestore, HapticRestoreOutcome, diagnose_haptics, ensure_haptics_armed_on,
+    play_haptic, play_haptic_on, restore_haptics_on,
 };
-pub use hidpp::feature::haptic_feedback::HapticWaveform;
+pub use hidpp::feature::haptic_feedback::{HapticIntensity, HapticWaveform};
 pub use hidpp::feature::multi_platform::OsMask;
 pub use hires_wheel::{
     ScrollReportingTarget, ScrollResolution, ScrollWheelMode, get_scroll_wheel_mode,
