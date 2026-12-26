@@ -9,9 +9,9 @@
 use gpui::{
     App, AppContext as _, Bounds, BoxShadow, ClickEvent, Context, Div, Entity, Hsla,
     InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point,
-    Render, SharedString, Size, StatefulInteractiveElement as _, Styled, Subscription, Window,
-    WindowAppearance, WindowBackgroundAppearance, WindowHandle, WindowId, WindowKind,
-    WindowOptions, canvas, div, img, linear_color_stop, linear_gradient, point,
+    Render, ScrollDelta, ScrollEvent, SharedString, Size, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, WindowAppearance, WindowBackgroundAppearance, WindowHandle, WindowId,
+    WindowKind, WindowOptions, canvas, div, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _, px, svg,
 };
 use openlogi_core::binding::{ActionRingIcon, ActionRingPath, ActionRingSize, RingSpokes};
@@ -410,8 +410,25 @@ struct ActiveRing {
     folder: ActionRingPath,
     /// The highlighted item of the showing level, by index.
     hovered: Option<usize>,
+    scroll_remainder: f32,
     /// Publishes click-away identity for exactly this active session's lifetime.
     _showing: ShowingRing,
+}
+
+// Combine fractional trackpad motion, but keep a single accelerated mouse
+// event from jumping multiple tracks or tabs.
+fn wheel_step(remainder: &mut f32, delta: ScrollDelta) -> Option<bool> {
+    let amount = match delta {
+        ScrollDelta::Lines(lines) => lines.y,
+        ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 40.0,
+    };
+    *remainder += amount;
+    if remainder.abs() < 1.0 {
+        return None;
+    }
+    let up = *remainder > 0.0;
+    *remainder = remainder.fract();
+    Some(up)
 }
 
 impl ActiveRing {
@@ -425,6 +442,7 @@ impl ActiveRing {
             commands,
             folder: Vec::new(),
             hovered: None,
+            scroll_remainder: 0.0,
             _showing: showing,
         }
     }
@@ -460,12 +478,26 @@ impl ActiveRing {
         if self.hovered == index {
             return false;
         }
+        self.scroll_remainder = 0.0;
         self.hovered = index;
         let _ = self.commands.send(OverlayCommand::Hover {
             session_id: self.invocation.session_id,
             path: index.and_then(|index| self.path_of(index)),
         });
         true
+    }
+
+    fn adjust(&mut self, delta: ScrollDelta) {
+        let Some(path) = self.hovered.and_then(|index| self.path_of(index)) else {
+            return;
+        };
+        if let Some(up) = wheel_step(&mut self.scroll_remainder, delta) {
+            let _ = self.commands.send(OverlayCommand::Adjust {
+                session_id: self.invocation.session_id,
+                path,
+                up,
+            });
+        }
     }
 
     /// Show the items of the folder at `index` of the showing level.
@@ -677,6 +709,12 @@ fn observe_pointer(
 }
 
 impl RingView {
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, _: &mut Context<Self>) {
+        if let RingState::Active(active) = &mut self.state {
+            active.adjust(event.delta);
+        }
+    }
+
     /// Open a view on `invocation` in `window`, reporting interactions through
     /// `commands`. `pointer` is shared by all of the ring's windows.
     #[cfg(any(not(target_os = "macos"), test))]
@@ -1027,6 +1065,7 @@ impl Render for RingView {
             .id("ring-root")
             .relative()
             .size_full()
+            .on_scroll(cx.listener(Self::scroll))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let heard_in = window.window_handle().window_id();
                 if matches!(this.placement, Placement::AtPointer) {
@@ -1284,6 +1323,22 @@ mod tests {
     use openlogi_ipc::ActionRingPresentation;
 
     use super::*;
+
+    #[test]
+    fn high_resolution_wheels_accumulate_without_accelerated_jumps() {
+        let mut rest = 0.0;
+        let pixels = |y| ScrollDelta::Pixels(point(px(0.0), px(y)));
+        assert_eq!(wheel_step(&mut rest, pixels(20.0)), None);
+        assert_eq!(wheel_step(&mut rest, pixels(20.0)), Some(true));
+        assert_eq!(
+            wheel_step(&mut rest, ScrollDelta::Lines(point(0.0, -3.0))),
+            Some(false)
+        );
+        assert_eq!(
+            wheel_step(&mut rest, ScrollDelta::Lines(point(1.0, 0.0))),
+            None
+        );
+    }
 
     fn window(id: u64) -> WindowId {
         WindowId::from(id)

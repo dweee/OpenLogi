@@ -570,6 +570,26 @@ impl Agent for AgentServer {
         Ok(())
     }
 
+    async fn action_ring_adjust(
+        self,
+        _: Context,
+        session_id: u64,
+        path: ActionRingPath,
+        up: bool,
+    ) -> Result<(), ActionRingCommandError> {
+        if let Some(step) = self.action_ring.adjust(session_id, path, up)? {
+            self.dispatcher
+                .dispatch(&step.action, Some(&step.device_key));
+            self.ring_haptics.play(
+                session_id,
+                step.haptic_route,
+                HapticWaveform::SubtleCollision,
+                "adjust",
+            );
+        }
+        Ok(())
+    }
+
     async fn action_ring_activate(
         self,
         _: Context,

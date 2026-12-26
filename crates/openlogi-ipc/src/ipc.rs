@@ -220,6 +220,7 @@ pub use succession::Identity;
 ///      [`ActionRingInvocation::items`] replaces the eight named slots, and
 ///      `action_ring_hover`/`action_ring_activate` address an item by its
 ///      [`ActionRingPath`]. `Action::ShowNamedActionsRing` appended.
+///      `Agent::action_ring_adjust` appended for wheel steps on a live ring.
 pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the
@@ -1450,4 +1451,10 @@ pub trait Agent {
     /// Long-poll the gesture hint: answers as soon as it differs from
     /// generation `since`, or with the unchanged hint after [`OBSERVE_HOLD`].
     async fn observe_gesture_hint(since: Generation) -> GestureHintObservation;
+    /// Adjust an eligible item by one wheel step, leaving the session open.
+    async fn action_ring_adjust(
+        session_id: u64,
+        path: ActionRingPath,
+        up: bool,
+    ) -> Result<(), ActionRingCommandError>;
 }

@@ -1678,6 +1678,16 @@ impl Agent for MockAgent {
         Err(openlogi_ipc::HapticNotificationError::Unavailable)
     }
 
+    async fn action_ring_adjust(
+        self,
+        _: Context,
+        _: u64,
+        _: ActionRingPath,
+        _: bool,
+    ) -> Result<(), ActionRingCommandError> {
+        Err(ActionRingCommandError::SessionNotFound)
+    }
+
     async fn action_ring_unhover(
         self,
         _: Context,

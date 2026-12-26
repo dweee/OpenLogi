@@ -36,6 +36,11 @@ pub(crate) enum OverlayCommand {
         session_id: u64,
         path: Option<ActionRingPath>,
     },
+    Adjust {
+        session_id: u64,
+        path: ActionRingPath,
+        up: bool,
+    },
     Activate {
         session_id: u64,
         path: ActionRingPath,
@@ -513,10 +518,14 @@ fn coalesce_command(current: OverlayCommand, next: OverlayCommand) -> OverlayCom
         OverlayCommand::Activate { session_id, .. } | OverlayCommand::Cancel { session_id } => {
             Some(*session_id)
         }
-        OverlayCommand::Hover { .. } => None,
+        OverlayCommand::Hover { .. } | OverlayCommand::Adjust { .. } => None,
     };
     match &next {
-        OverlayCommand::Hover { session_id, .. } if Some(*session_id) == closing => current,
+        OverlayCommand::Hover { session_id, .. } | OverlayCommand::Adjust { session_id, .. }
+            if Some(*session_id) == closing =>
+        {
+            current
+        }
         _ => next,
     }
 }
@@ -537,6 +546,14 @@ async fn send_command(client: &AgentClient, command: OverlayCommand) -> bool {
             session_id,
             path: None,
         } => client.action_ring_unhover(ctx, session_id).await.is_ok(),
+        OverlayCommand::Adjust {
+            session_id,
+            path,
+            up,
+        } => client
+            .action_ring_adjust(ctx, session_id, path, up)
+            .await
+            .is_ok(),
         OverlayCommand::Activate { session_id, path } => client
             .action_ring_activate(ctx, session_id, path)
             .await

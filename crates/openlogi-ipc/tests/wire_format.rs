@@ -723,6 +723,14 @@ fn action_ring_types() {
     assert_wire(&ActionRingCommandError::SessionNotFound, "00");
     assert_wire(&ActionRingCommandError::SlotEmpty, "01");
     // Appended after the Flow pairing methods.
+    assert_wire(
+        &AgentRequest::ActionRingAdjust {
+            session_id: 7,
+            path: vec![1, 2],
+            up: true,
+        },
+        "3e0702010201",
+    );
     assert_wire(&AgentRequest::ActionRingUnhover { session_id: 7 }, "3907");
     assert_wire(
         &AgentRequest::NotifyHaptic {

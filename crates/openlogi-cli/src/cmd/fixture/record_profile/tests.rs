@@ -460,6 +460,16 @@ impl Agent for TestAgent {
         unreachable!("profile capture is read-only")
     }
 
+    async fn action_ring_adjust(
+        self,
+        _: TarpcContext,
+        _: u64,
+        _: ActionRingPath,
+        _: bool,
+    ) -> Result<(), ActionRingCommandError> {
+        Err(ActionRingCommandError::SessionNotFound)
+    }
+
     async fn action_ring_unhover(
         self,
         _: TarpcContext,
