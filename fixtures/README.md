@@ -123,12 +123,13 @@ The firmware-entities case is excluded because the bootloader and application en
 
 ## G604 capture
 
-`devices/g604-001` records a G604 (`wpid 0x4085`) on a Lightspeed receiver,
-slot 1. Its feature table includes `0x8100` and `0x8110`, but not
-`0x1b04`; the fixture therefore records no reprogrammable-control table and
-does not establish a button-slot mapping. The profile reports no mapped button
-capability. DPI, battery, wheel, and unsupported SmartShift/backlight
-reads are covered by seven cassettes.
+`devices/g604-001` records a G604 (`wpid 0x4085`, primary model key `0b024`)
+on a Lightspeed receiver, slot 1. Its feature table includes `0x8100` and
+`0x8110`, but not `0x1b04`; the fixture therefore records no
+reprogrammable-control table, while OpenLogi maps its verified 13-slot
+`0x8110` gaming layout (`G604_LIGHTSPEED`, shared across Lightspeed `04085`
+and Bluetooth `0b024`). DPI, battery, wheel, and unsupported
+SmartShift/backlight reads are covered by seven cassettes.
 
 The firmware-entities cassette is intentionally excluded: its
 transport-specific response bytes are nonzero and not classified for this
