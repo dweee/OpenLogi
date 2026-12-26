@@ -55,6 +55,24 @@ pub async fn run(args: OnboardArgs) -> Result<()> {
     println!("device: {name} ({route})");
 
     if let Some(sector) = args.profile {
+        if sector >= 0x100 {
+            if args.has_write_flags() {
+                bail!("factory profiles are read-only");
+            }
+            let rom = openlogi_hid::write::inspect_factory_profile(
+                &*openlogi_hid::host::backend(),
+                &route,
+                sector,
+            )
+            .await?;
+            if !rom.crc_verified {
+                println!(
+                    "  factory ROM: unverified CRC (0xffff), two identical reads, display only"
+                );
+            }
+            print_profile_sector(sector, &rom.profile);
+            return Ok(());
+        }
         let mut profile = openlogi_hid::read_onboard_profile(&route, sector)
             .await
             .with_context(|| format!("read onboard profile sector {sector}"))?;

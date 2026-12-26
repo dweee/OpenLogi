@@ -37,7 +37,8 @@ use tracing::{debug, warn};
 
 pub use hidpp::feature::onboard_profiles::OnboardProfilesInfo;
 pub use hidpp::feature::onboard_profiles::format3::{
-    ButtonDescriptor, Format3Error, OnboardProfileSector, crc16_ccitt, special_code,
+    ButtonDescriptor, FactoryProfileInspection, Format3Error, OnboardProfileSector, crc16_ccitt,
+    special_code,
 };
 
 use crate::SharedChannel;
@@ -76,6 +77,12 @@ pub enum OnboardProfileWriteError {
         /// Rejected sector address.
         sector: u16,
     },
+    /// The requested sector is outside the device's reported factory bank.
+    #[error("factory profile sector {0:#06x} is not advertised")]
+    UnknownFactorySector(u16),
+    /// A factory image without a checksum differed between the two reads.
+    #[error("factory profile sector {0:#06x} changed between reads")]
+    InconsistentFactorySector(u16),
     /// Target profile sector is outside the device's writable user profile range.
     #[error("invalid profile sector {sector:#06x} (writable sectors: 1..{sector_count})")]
     InvalidProfileSector {
@@ -176,6 +183,53 @@ pub async fn get_onboard(
 /// Read the onboard memory on an open [`SharedChannel`].
 pub async fn get_onboard_on(shared: &SharedChannel) -> Result<OnboardState, WriteError> {
     get_onboard_on_channel(shared.channel(), shared.device_index()).await
+}
+
+/// Inspect a factory profile for display only. User sectors always go
+/// through the strict CRC checks in [`read_onboard_profile`].
+pub async fn inspect_factory_profile(
+    backend: &dyn HidBackend,
+    route: &DeviceRoute,
+    sector: u16,
+) -> Result<FactoryProfileInspection, OnboardProfileWriteError> {
+    let index = route.device_index();
+    with_route(backend, route, move |channel| async move {
+        Ok(inspect_factory_on_channel(&channel, index, sector).await)
+    })
+    .await?
+}
+
+async fn inspect_factory_on_channel(
+    channel: &Arc<HidppChannel>,
+    index: u8,
+    sector: u16,
+) -> Result<FactoryProfileInspection, OnboardProfileWriteError> {
+    let mut device = Device::new(Arc::clone(channel), index)
+        .await
+        .map_err(|_| WriteError::DeviceUnreachable { index })?;
+    let onboard = open_feature::<OnboardProfilesFeature>(&mut device).await?;
+    let err = |e| classify_hidpp_error(e, HidppOperation::ReadOnboard, 0x8100);
+    let info = onboard.get_info().await.map_err(err)?;
+    ensure_format3_hardware(&info)?;
+    let last = ROM_DIRECTORY_SECTOR + u16::from(info.profile_count_oob);
+    if sector <= ROM_DIRECTORY_SECTOR || sector > last {
+        return Err(OnboardProfileWriteError::UnknownFactorySector(sector));
+    }
+    let bytes = onboard
+        .read_sector(sector, info.sector_size)
+        .await
+        .map_err(err)?;
+    let inspection = OnboardProfileSector::inspect_factory(&bytes)?;
+    if !inspection.crc_verified
+        && onboard
+            .read_sector(sector, info.sector_size)
+            .await
+            .map_err(err)?
+            != bytes
+    {
+        return Err(OnboardProfileWriteError::InconsistentFactorySector(sector));
+    }
+    Ok(inspection)
 }
 
 /// Read and decode one format-3 onboard profile `sector` on `route`.

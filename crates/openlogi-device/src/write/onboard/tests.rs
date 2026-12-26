@@ -25,6 +25,7 @@ struct FakeG604Flash {
     dpi_index: u8,
     battery_pct: u8,
     battery_status: u8, // 0 = Discharging, 1 = Recharging
+    change_rom_after_read: bool,
     corrupt_next_write_sector: Option<u16>,
     fail_write_end_but_commit: bool,
     write_in_progress: Option<(u16, Vec<u8>)>,
@@ -74,6 +75,7 @@ impl FakeG604Flash {
             dpi_index: 2,
             battery_pct: 90,
             battery_status: 0, // Discharging
+            change_rom_after_read: false,
             corrupt_next_write_sector: None,
             fail_write_end_but_commit: false,
             write_in_progress: None,
@@ -160,6 +162,9 @@ impl FakeG604Flash {
                 }
                 let mut payload = [0u8; 16];
                 payload.copy_from_slice(&data[offset..offset + 16]);
+                if self.change_rom_after_read && sector == 0x101 && offset + 16 == data.len() {
+                    self.sectors.get_mut(&sector).unwrap()[0x0d] ^= 1;
+                }
                 Some(Self::reply_long(request, payload))
             }
             0x06 => {
@@ -601,4 +606,41 @@ async fn enabling_only_preserves_opaque_directory_bytes_and_skips_unchanged_flas
     assert_eq!(guard.written_sectors, [USER_DIRECTORY_SECTOR]);
     assert_eq!(guard.sectors[&0][100], 0x42);
     verify_sector_crc(&guard.sectors[&0]).unwrap();
+}
+
+#[tokio::test]
+async fn unsealed_rom_is_inspection_only_and_user_crc_checks_remain_strict() {
+    let state = Arc::new(Mutex::new(FakeG604Flash::new()));
+    let shared = make_g604_channel(Arc::clone(&state), false).await;
+    {
+        let mut flash = state.lock().unwrap();
+        let mut data = flash.sectors[&1].clone();
+        data[FORMAT3_CRC_OFFSET..].fill(0xff);
+        flash.sectors.insert(0x101, data.clone());
+        flash.sectors.insert(1, data);
+    }
+
+    let read = |sector| inspect_factory_on_channel(shared.channel(), shared.device_index(), sector);
+    let rom = read(0x101).await.unwrap();
+    assert!(!rom.crc_verified);
+    state.lock().unwrap().change_rom_after_read = true;
+    assert!(matches!(
+        read(0x101).await,
+        Err(OnboardProfileWriteError::InconsistentFactorySector(0x101))
+    ));
+    assert_eq!(rom.profile.name().as_deref(), Some("Default"));
+    for sector in [0, 1, 0x100, 0x102, 0x201] {
+        assert!(read(sector).await.is_err());
+    }
+    for sector in [1, 0x101] {
+        assert!(read_onboard_profile_on(&shared, sector).await.is_err());
+    }
+    {
+        let mut flash = state.lock().unwrap();
+        flash.sectors.get_mut(&0x101).unwrap()[FORMAT3_CRC_OFFSET] = 0x01;
+    }
+    assert!(read(0x101).await.is_err());
+    let flash = state.lock().unwrap();
+    assert!(flash.written_sectors.is_empty());
+    assert!(flash.mode_switches.is_empty());
 }

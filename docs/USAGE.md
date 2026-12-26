@@ -346,6 +346,18 @@ Stable error codes: `agent_unavailable`, `handshake_failed`, `version_mismatch`,
 `config_reload_failed`, and `config_reload_unknown`. A protocol mismatch requires matching
 OpenLogi CLI and agent builds; it never triggers direct-hardware fallback.
 
+## G604 onboard profiles
+
+`openlogi diag onboard --device G604` lists the active bank and enabled
+profiles. Add `--profile 1` through `--profile 5` to inspect a user profile.
+Without edit flags these commands only read the device.
+
+Use `--profile 257` to inspect the first factory profile if advertised.
+Some G604 ROM images return `0xffff` in the checksum field. OpenLogi labels
+these as unverified and requires two identical reads and valid profile
+fields before displaying them. They cannot be edited. User profiles,
+directory sectors and rollback backups still require valid checksums.
+
 ## Firmware inventory
 
 Run `openlogi firmware check` with the devices awake. It reads firmware
