@@ -36,16 +36,16 @@ pub async fn run(_args: FeaturesArgs) -> Result<()> {
 
 /// One online paired device, and what `diag features` reads from it.
 #[derive(Debug, PartialEq, Eq)]
-struct Section {
+pub(in crate::cmd) struct Section {
     /// The receiver's codename for the device, or `Slot <n>` without one.
-    name: String,
-    route: DeviceRoute,
-    read: Read,
+    pub(in crate::cmd) name: String,
+    pub(in crate::cmd) route: DeviceRoute,
+    pub(in crate::cmd) read: Read,
 }
 
 /// What `diag features` reads from one device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Read {
+pub(in crate::cmd) enum Read {
     /// The HID++ 2.0 feature table and the `0x0003` firmware entities.
     Tables,
     /// Neither: the inventory probe found the device answers as HID++ 1.0
@@ -58,7 +58,7 @@ enum Read {
 }
 
 /// Every online paired device in `inventories`, in enumeration order.
-fn sections(inventories: &[DeviceInventory]) -> Vec<Section> {
+pub(in crate::cmd) fn sections(inventories: &[DeviceInventory]) -> Vec<Section> {
     inventories
         .iter()
         .flat_map(|inv| {

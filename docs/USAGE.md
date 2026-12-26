@@ -24,6 +24,7 @@ same inventory in the GUI.
 ```sh
 openlogi list                 # paired devices: slot, codename, kind, online, battery
 openlogi assets sync          # pre-fetch device renders from the fastest available mirror
+openlogi firmware check       # installed firmware entities and advertised DFU interfaces
 openlogi diag features        # dump every HID++ feature the active device reports
 openlogi diag controls        # dump reprogrammable controls and capability flags
 openlogi diag hidpp --feature 0x1b05 --call 0   # call one HID++ 2.0 feature function with raw parameters
@@ -344,6 +345,19 @@ Stable error codes: `agent_unavailable`, `handshake_failed`, `version_mismatch`,
 `config_error`, `config_conflict`, `config_busy`, `config_save_failed`,
 `config_reload_failed`, and `config_reload_unknown`. A protocol mismatch requires matching
 OpenLogi CLI and agent builds; it never triggers direct-hardware fallback.
+
+## Firmware inventory
+
+Run `openlogi firmware check` with the devices awake. It reads firmware
+entities and lists the DFU interfaces that each device advertises. A listed
+interface alone does not establish that an image is compatible or available.
+
+On Linux, `openlogi firmware check --fwupd` also reports the devices and
+receivers detected by the local fwupd HID++ plugin and any updates in its
+cached catalog. It requires `fwupdmgr` on PATH. The two inventories can
+differ. An empty result does not establish that the installed firmware is
+current. Neither command refreshes metadata, downloads an image, enters
+the bootloader or writes firmware.
 
 ## Wheel adjustment in the Actions Ring
 
