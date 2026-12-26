@@ -121,9 +121,6 @@ fn reviewed_detail_tabs(id: &str) -> Vec<DetailTab> {
             DetailTab::Pointer,
             DetailTab::Device,
         ],
-        // The G604 exposes pointer and lighting capabilities, but no mapped
-        // reprogrammable controls yet.
-        "g604-001" => vec![DetailTab::Pointer, DetailTab::Lighting, DetailTab::Device],
         // A keyboard with HID++ controls and no pointer sensor gets Keys and
         // the ring editor. Its Fn lock, OS layout, backlight, Easy-Switch, and
         // disabled-key settings are cards on the Device tab, not extra tabs.
@@ -137,11 +134,11 @@ fn reviewed_detail_tabs(id: &str) -> Vec<DetailTab> {
         | "mx-creative-keypad-001" => {
             vec![DetailTab::Keys, DetailTab::ActionsRing, DetailTab::Device]
         }
-        // The G305 has no ReprogControls, so it is a gaming mouse with the
-        // standard buttons: the OS hook remaps them, and it gets no Actions
-        // Ring. Its DPI (0x2201) adds Pointer and its DPI LED (0x8070) adds
-        // Lighting.
-        "g305-001" => vec![
+        // The G305 and G604 have no ReprogControls, so they are gaming mice
+        // (standard OS-hook buttons on G305; verified 13-slot 0x8100/0x8110
+        // layout on G604) with no Actions Ring. Their DPI (0x2201) adds
+        // Pointer and their DPI LED (0x8070) adds Lighting.
+        "g305-001" | "g604-001" => vec![
             DetailTab::Buttons,
             DetailTab::Pointer,
             DetailTab::Lighting,

@@ -628,6 +628,125 @@ mod tests {
     }
 
     #[test]
+    fn g604_routes_existing_click_bindings_to_their_physical_slots() {
+        let mut cfg = Config::default();
+        let layout = GamingLayout::for_model_key("0b024").unwrap();
+        let plan = |config: &Config| {
+            super::plan_for_device(
+                config,
+                super::PlanDevice {
+                    physical_key: PhysicalDeviceKey::parse("unit:12345678").unwrap(),
+                    config_key: "g604",
+                    route: DeviceRoute::Direct {
+                        vendor_id: 0x046d,
+                        product_id: 0xb024,
+                    },
+                    layout: Some(layout),
+                },
+                None,
+                0,
+                true,
+            )
+            .with_onboard(config, Some(layout))
+        };
+
+        assert!(host_slots(&plan(&cfg)).is_none());
+        for (button, action) in [
+            (ButtonId::MiddleClick, Action::SelectAll),
+            (ButtonId::Back, Action::Paste),
+            (ButtonId::Forward, Action::Copy),
+        ] {
+            cfg.set_binding("g604", button, Binding::Single(action));
+        }
+
+        let mapped = plan(&cfg);
+        let slots = host_slots(&mapped).unwrap();
+        assert_eq!(slots[0], (ButtonId::LeftClick, SlotRoute::Native));
+        assert_eq!(slots[1], (ButtonId::RightClick, SlotRoute::Native));
+        for (slot, button, action) in [
+            (2, ButtonId::MiddleClick, Action::SelectAll),
+            (4, ButtonId::Back, Action::Paste),
+            (5, ButtonId::Forward, Action::Copy),
+        ] {
+            assert_eq!(slots[slot], (button, SlotRoute::Captured));
+            assert_eq!(mapped.dispatch.bindings[&button].click_action(), action);
+        }
+
+        cfg.app_settings.capture_mouse_events = false;
+        assert!(host_slots(&plan(&cfg)).is_none());
+    }
+
+    #[test]
+    fn g604_supports_lightspeed_and_ble_gshift_dpi_shift_and_all_13_slots() {
+        for (model_key, route) in [
+            (
+                "04085",
+                DeviceRoute::Bolt {
+                    receiver_uid: "c539:deadbeef".into(),
+                    slot: 1,
+                },
+            ),
+            (
+                "0b024",
+                DeviceRoute::Direct {
+                    vendor_id: 0x046d,
+                    product_id: 0xb024,
+                },
+            ),
+        ] {
+            let layout = GamingLayout::for_model_key(model_key)
+                .expect("G604 resolves on both Lightspeed and BLE");
+            assert_eq!(layout.slots.len(), 13);
+            assert_eq!(layout.stock_dpi_presets, &[400, 800, 1600, 3200]);
+
+            // Binding G-Shift on G4 enters host mode and maps all 13 0x8110 slots.
+            let mut cfg = Config::default();
+            cfg.set_binding("g604", ButtonId::G4, Binding::Single(Action::GShift));
+            let plan = super::plan_for_device(
+                &cfg,
+                super::PlanDevice {
+                    physical_key: PhysicalDeviceKey::parse("unit:12345678").unwrap(),
+                    config_key: "g604",
+                    route: route.clone(),
+                    layout: Some(layout),
+                },
+                None,
+                0,
+                true,
+            )
+            .with_onboard(&cfg, Some(layout));
+
+            let slots = host_slots(&plan).expect("G-Shift activates host mode");
+            assert_eq!(slots.len(), 13);
+            assert_eq!(slots[3], (ButtonId::G4, SlotRoute::Captured));
+            assert_eq!(slots[9], (ButtonId::DpiDown, SlotRoute::Captured));
+            assert_eq!(slots[10], (ButtonId::DpiUp, SlotRoute::Captured));
+            assert_eq!(slots[11], (ButtonId::WheelTiltLeft, SlotRoute::Captured));
+            assert_eq!(slots[12], (ButtonId::WheelTiltRight, SlotRoute::Captured));
+
+            // Default (unmodified) G4 carries stock Action::DpiShift in dispatch.
+            let stock_cfg = Config::default();
+            let stock_plan = super::plan_for_device(
+                &stock_cfg,
+                super::PlanDevice {
+                    physical_key: PhysicalDeviceKey::parse("unit:12345678").unwrap(),
+                    config_key: "g604",
+                    route,
+                    layout: Some(layout),
+                },
+                None,
+                0,
+                true,
+            )
+            .with_onboard(&stock_cfg, Some(layout));
+            assert_eq!(
+                stock_plan.dispatch.bindings[&ButtonId::G4].click_action(),
+                Action::DpiShift
+            );
+        }
+    }
+
+    #[test]
     fn g502_stays_onboard_until_a_host_only_button_is_rebound() {
         let mut cfg = Config::default();
         let plan = g502_plan(&cfg);
