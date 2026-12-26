@@ -111,7 +111,7 @@ impl FakeG604Flash {
             (0x00, 0x00) => {
                 let id = u16::from_be_bytes([request[4], request[5]]);
                 let idx = match id {
-                    0x1000 => FEAT_BATTERY,
+                    0x1000 if self.battery_status != 255 => FEAT_BATTERY,
                     0x8100 => FEAT_ONBOARD,
                     _ => 0x00,
                 };
@@ -521,4 +521,84 @@ async fn single_enabled_profile_reloads_via_mode_toggle_and_tolerates_fn8_commit
     let guard = state.lock().unwrap();
     assert!(guard.profile_switches.is_empty());
     assert_eq!(guard.mode_switches, vec![2, 1]);
+}
+
+#[tokio::test]
+async fn refuses_untrusted_flash_inputs_before_any_write() {
+    for case in [
+        "directory CRC",
+        "profile CRC",
+        "battery error",
+        "missing battery",
+        "unlisted sector",
+        "last profile",
+    ] {
+        let mut flash = FakeG604Flash::new();
+        let mut sector = 1;
+        let mut enabled = Some(false);
+        match case {
+            "directory CRC" => flash.sectors.get_mut(&0).unwrap()[1] ^= 1,
+            "profile CRC" => flash.sectors.get_mut(&1).unwrap()[1] ^= 1,
+            "battery error" => flash.battery_status = 6,
+            "missing battery" => flash.battery_status = 255,
+            "unlisted sector" => {
+                sector = 4;
+                flash.sectors.insert(4, flash.sectors[&1].clone());
+                enabled = None;
+            }
+            "last profile" => {
+                let mut dir = DirectorySector::decode(&flash.sectors[&0]).unwrap();
+                dir.entries.truncate(1);
+                flash.sectors.insert(0, dir.encode().unwrap().to_vec());
+            }
+            _ => unreachable!(),
+        }
+        let state = Arc::new(Mutex::new(flash));
+        let shared = make_g604_channel(Arc::clone(&state), false).await;
+        write_onboard_profile_verified_on(
+            &shared,
+            sector,
+            &OnboardProfileSector::g604_stock(),
+            OnboardProfileWriteOptions {
+                set_enabled: enabled,
+            },
+        )
+        .await
+        .expect_err(case);
+        let guard = state.lock().unwrap();
+        assert!(
+            guard.written_sectors.is_empty() && guard.write_in_progress.is_none(),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn enabling_only_preserves_opaque_directory_bytes_and_skips_unchanged_flash() {
+    let mut flash = FakeG604Flash::new();
+    let bytes = flash.sectors.get_mut(&0).unwrap();
+    bytes[100] = 0x42;
+    let crc = crc16_ccitt(&bytes[..FORMAT3_CRC_OFFSET]);
+    bytes[FORMAT3_CRC_OFFSET..].copy_from_slice(&crc.to_be_bytes());
+    let state = Arc::new(Mutex::new(flash));
+    let shared = make_g604_channel(Arc::clone(&state), false).await;
+    let profile = read_onboard_profile_on(&shared, 3).await.unwrap();
+    for changed in [true, false] {
+        let outcome = write_onboard_profile_verified_on(
+            &shared,
+            3,
+            &profile,
+            OnboardProfileWriteOptions {
+                set_enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.directory_updated, changed);
+        assert!(!outcome.reloaded);
+    }
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.written_sectors, [USER_DIRECTORY_SECTOR]);
+    assert_eq!(guard.sectors[&0][100], 0x42);
+    verify_sector_crc(&guard.sectors[&0]).unwrap();
 }

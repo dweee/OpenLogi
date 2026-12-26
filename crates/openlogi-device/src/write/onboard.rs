@@ -25,8 +25,7 @@ use hidpp::{
         onboard_profiles::{
             self, OnboardProfilesFeature, ROM_DIRECTORY_SECTOR, USER_DIRECTORY_SECTOR,
             format3::{
-                DirectoryEntry, DirectorySector, FORMAT3_CRC_OFFSET, FORMAT3_SECTOR_SIZE,
-                verify_sector_crc,
+                DirectorySector, FORMAT3_CRC_OFFSET, FORMAT3_SECTOR_SIZE, verify_sector_crc,
             },
         },
         unified_battery::{BatteryStatus as UnifiedBatteryStatus, UnifiedBatteryFeature},
@@ -95,6 +94,15 @@ pub enum OnboardProfileWriteError {
         /// Required minimum percentage.
         minimum: u8,
     },
+    /// Battery status is missing, invalid, or indicates a hardware fault.
+    #[error("cannot verify a healthy battery for onboard flash write")]
+    UnsafeBattery,
+    /// The directory cannot be safely edited or does not list the requested sector.
+    #[error("invalid onboard directory or unlisted profile sector")]
+    InvalidDirectory,
+    /// A directory edit would leave no profiles enabled.
+    #[error("cannot disable the last enabled onboard profile")]
+    LastEnabledProfile,
     /// Updating directory sector 0 is refused over Bluetooth LE links.
     #[error("refusing to write directory sector 0 over Bluetooth LE")]
     BleDirectoryWriteUnsupported,
@@ -331,9 +339,9 @@ async fn write_onboard_profile_verified_on_channel(
         .read_sector(USER_DIRECTORY_SECTOR, info.sector_size)
         .await
         .map_err(err)?;
-    let current_dir = DirectorySector::decode(&dir_backup).ok();
+    let mut directory = DirectorySector::decode(&dir_backup)?;
 
-    let planned_dir = plan_directory_update(current_dir.as_ref(), &info, sector, options)?;
+    let planned_dir = plan_directory_update(&mut directory, &dir_backup, &info, sector, options)?;
     // BLE HID++ channels are long-report-only; never write directory sector 0 over BLE.
     if planned_dir.is_some() && !channel.supports_short {
         return Err(OnboardProfileWriteError::BleDirectoryWriteUnsupported);
@@ -344,34 +352,33 @@ async fn write_onboard_profile_verified_on_channel(
         .await
         .map_err(err)?;
 
-    // Write profile sector first, then directory sector 0 last (commit point).
-    write_sector_or_rollback(
-        &onboard,
-        sector,
-        &sealed_profile,
-        &[(sector, &profile_backup)],
-    )
-    .await?;
+    verify_sector_crc(&profile_backup)?;
 
-    let mut effective_dir = current_dir;
-    let directory_updated = if let Some((updated_dir, sealed_dir)) = planned_dir {
+    // Write profile sector first, then directory sector 0 last (commit point).
+    let profile_changed = profile_backup != sealed_profile;
+    if profile_changed {
         write_sector_or_rollback(
             &onboard,
-            USER_DIRECTORY_SECTOR,
-            &sealed_dir,
-            &[
-                (sector, &profile_backup),
-                (USER_DIRECTORY_SECTOR, &dir_backup),
-            ],
+            sector,
+            &sealed_profile,
+            &[(sector, &profile_backup)],
         )
         .await?;
-        effective_dir = Some(updated_dir);
+    }
+
+    let directory_updated = if let Some(sealed_dir) = planned_dir {
+        let mut backups = Vec::new();
+        if profile_changed {
+            backups.push((sector, profile_backup.as_slice()));
+        }
+        backups.push((USER_DIRECTORY_SECTOR, dir_backup.as_slice()));
+        write_sector_or_rollback(&onboard, USER_DIRECTORY_SECTOR, &sealed_dir, &backups).await?;
         true
     } else {
         false
     };
 
-    let reloaded = reload_if_active(&onboard, sector, profile, effective_dir.as_ref()).await;
+    let reloaded = profile_changed && reload_if_active(&onboard, sector, profile, &directory).await;
 
     Ok(OnboardProfileWriteOutcome {
         sector,
@@ -403,76 +410,91 @@ async fn check_battery_for_flash_write(
     if let Ok(unified) = open_feature::<UnifiedBatteryFeature>(device).await
         && let Ok(info) = unified.get_battery_info().await
     {
-        if info.status == UnifiedBatteryStatus::Discharging
-            && info.charging_percentage < MIN_BATTERY_FOR_RADIO_SAVE
-        {
-            return Err(OnboardProfileWriteError::LowBattery {
-                percentage: info.charging_percentage,
-                minimum: MIN_BATTERY_FOR_RADIO_SAVE,
-            });
-        }
-        return Ok(());
+        let discharging = match info.status {
+            UnifiedBatteryStatus::Discharging => true,
+            UnifiedBatteryStatus::Charging
+            | UnifiedBatteryStatus::ChargingNearlyFull
+            | UnifiedBatteryStatus::Full
+            | UnifiedBatteryStatus::ChargingSlow => false,
+            _ => return Err(OnboardProfileWriteError::UnsafeBattery),
+        };
+        return check_battery_level(info.charging_percentage, discharging);
     }
+    let legacy = open_feature::<BatteryStatusFeature>(device)
+        .await
+        .map_err(|_| OnboardProfileWriteError::UnsafeBattery)?;
+    let info = legacy
+        .get_battery_level_status()
+        .await
+        .map_err(|_| OnboardProfileWriteError::UnsafeBattery)?;
+    let discharging = match info.status {
+        LegacyBatteryStatus::Discharging => true,
+        LegacyBatteryStatus::Recharging
+        | LegacyBatteryStatus::AlmostFull
+        | LegacyBatteryStatus::Full
+        | LegacyBatteryStatus::SlowRecharge => false,
+        _ => return Err(OnboardProfileWriteError::UnsafeBattery),
+    };
+    check_battery_level(info.discharge_level, discharging)
+}
 
-    if let Ok(legacy) = open_feature::<BatteryStatusFeature>(device).await
-        && let Ok(info) = legacy.get_battery_level_status().await
-        && info.status == LegacyBatteryStatus::Discharging
-        && info.discharge_level < MIN_BATTERY_FOR_RADIO_SAVE
-    {
+fn check_battery_level(percentage: u8, discharging: bool) -> Result<(), OnboardProfileWriteError> {
+    if percentage > 100 {
+        return Err(OnboardProfileWriteError::UnsafeBattery);
+    }
+    if discharging && percentage < MIN_BATTERY_FOR_RADIO_SAVE {
         return Err(OnboardProfileWriteError::LowBattery {
-            percentage: info.discharge_level,
+            percentage,
             minimum: MIN_BATTERY_FOR_RADIO_SAVE,
         });
     }
-
     Ok(())
 }
 
 fn plan_directory_update(
-    current: Option<&DirectorySector>,
+    dir: &mut DirectorySector,
+    backup: &[u8],
     info: &OnboardProfilesInfo,
     sector: u16,
     options: OnboardProfileWriteOptions,
-) -> Result<Option<(DirectorySector, [u8; FORMAT3_SECTOR_SIZE])>, OnboardProfileWriteError> {
-    let Some(want_enabled) = options.set_enabled else {
+) -> Result<Option<[u8; FORMAT3_SECTOR_SIZE]>, OnboardProfileWriteError> {
+    if dir.entries.len() > usize::from(info.profile_count)
+        || dir.entries.iter().enumerate().any(|(i, entry)| {
+            entry.sector == USER_DIRECTORY_SECTOR
+                || entry.sector >= u16::from(info.sector_count)
+                || dir.entries[..i]
+                    .iter()
+                    .any(|other| other.sector == entry.sector)
+        })
+    {
+        return Err(OnboardProfileWriteError::InvalidDirectory);
+    }
+    let index = dir
+        .entries
+        .iter()
+        .position(|entry| entry.sector == sector)
+        .ok_or(OnboardProfileWriteError::InvalidDirectory)?;
+    let Some(enabled) = options.set_enabled else {
         return Ok(None);
     };
-
-    let mut dir = match current {
-        Some(existing) => existing.clone(),
-        None => DirectorySector {
-            entries: (1..=u16::from(info.profile_count.max(1)))
-                .map(|slot| DirectoryEntry {
-                    sector: slot,
-                    enabled: false,
-                    reserved: 0x00,
-                })
-                .collect(),
-        },
-    };
-
-    let mut changed = current.is_none();
-    if let Some(entry) = dir.entries.iter_mut().find(|entry| entry.sector == sector) {
-        if entry.enabled != want_enabled {
-            entry.enabled = want_enabled;
-            changed = true;
-        }
-    } else {
-        dir.entries.push(DirectoryEntry {
-            sector,
-            enabled: want_enabled,
-            reserved: 0x00,
-        });
-        changed = true;
-    }
-
-    if !changed {
+    if dir.entries[index].enabled == enabled {
         return Ok(None);
     }
+    dir.entries[index].enabled = enabled;
+    if !dir.entries.iter().any(|entry| entry.enabled) {
+        return Err(OnboardProfileWriteError::LastEnabledProfile);
+    }
 
-    let sealed = dir.encode()?;
+    // Modify only the enable byte and CRC. Keep the device's padding and
+    // unknown fields intact, including bytes after the directory terminator.
+    let mut sealed: [u8; FORMAT3_SECTOR_SIZE] = backup
+        .try_into()
+        .map_err(|_| OnboardProfileWriteError::InvalidDirectory)?;
+    sealed[index * 4 + 2] = u8::from(enabled);
+    let crc = crc16_ccitt(&sealed[..FORMAT3_CRC_OFFSET]);
+    sealed[FORMAT3_CRC_OFFSET..].copy_from_slice(&crc.to_be_bytes());
     verify_sector_crc(&sealed)?;
-    Ok(Some((dir, sealed)))
+    Ok(Some(sealed))
 }
 
 async fn write_sector_or_rollback(
@@ -571,7 +593,7 @@ async fn reload_if_active(
     onboard: &OnboardProfilesFeature,
     sector: u16,
     profile: &OnboardProfileSector,
-    directory: Option<&DirectorySector>,
+    directory: &DirectorySector,
 ) -> bool {
     let Ok(mode) = onboard.get_mode().await else {
         return false;
@@ -588,14 +610,20 @@ async fn reload_if_active(
 
     let saved_dpi_index = onboard.get_current_dpi_index().await.ok();
 
-    let other_enabled = directory.and_then(|dir| {
-        dir.entries
-            .iter()
-            .filter(|entry| {
-                entry.enabled && entry.sector != sector && entry.sector < ROM_DIRECTORY_SECTOR
-            })
-            .find_map(|entry| u8::try_from(entry.sector).ok().and_then(NonZeroU8::new))
-    });
+    if !directory
+        .entries
+        .iter()
+        .any(|entry| entry.sector == sector && entry.enabled)
+    {
+        return false;
+    }
+    let other_enabled = directory
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.enabled && entry.sector != sector && entry.sector < ROM_DIRECTORY_SECTOR
+        })
+        .find_map(|entry| u8::try_from(entry.sector).ok().and_then(NonZeroU8::new));
 
     let reloaded = if let Some(other) = other_enabled {
         onboard.set_current_profile(other).await.is_ok()
