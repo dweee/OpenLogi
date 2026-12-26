@@ -8,6 +8,7 @@ pub mod assets;
 pub mod backlight;
 pub mod camera;
 pub mod diag;
+pub mod firmware;
 pub mod fixture;
 pub mod haptic;
 #[cfg(target_os = "macos")]
@@ -36,6 +37,9 @@ pub enum Command {
     /// Real-device round-trip smoke tests against the HID++ write path.
     #[command(subcommand)]
     Diag(diag::DiagCmd),
+    /// Inspect installed firmware and update capabilities without changing device state.
+    #[command(subcommand)]
+    Firmware(firmware::FirmwareCmd),
     /// Record and validate privacy-safe device fixtures.
     #[command(subcommand)]
     Fixture(fixture::FixtureCmd),
@@ -62,6 +66,7 @@ impl Command {
             // `assets sync` is blocking HTTP — no need for the async runtime.
             Self::Assets(cmd) => cmd.run()?,
             Self::Diag(cmd) => cmd.run().await?,
+            Self::Firmware(cmd) => cmd.run().await?,
             Self::Fixture(cmd) => cmd.run().await?,
             Self::Light(cmd) => cmd.run().await?,
         }
