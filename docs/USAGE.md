@@ -375,6 +375,18 @@ burst turns it on and the agent turns it back off 2 seconds after the last
 one. A device that does not advertise the waveform, or that reports it cannot
 play right now, fails before anything is sent.
 
+### Direct haptic diagnostics
+
+Run `openlogi diag haptics --device "MX Master 4"` to read firmware status,
+intensity, power saving and the supported waveform IDs. This command opens
+the device directly. Use it with the agent stopped if the HID channel is busy.
+
+Add `--play 27` to preview WhisperCollision if the mouse advertises it.
+Preview leaves settings alone and requires an enabled, ready haptic engine.
+Use `--preset medium` separately to change intensity. The MX Master 4
+presets are subtle (25%), low (45%), medium (60%) and high (100%). The
+command checks the result and preserves the enable and power-saving flags.
+
 ## Asset synchronization
 
 Asset synchronization probes `assets.openlogi.org`, the Cloudflare Pages alias

@@ -17,6 +17,7 @@ pub mod battery;
 pub mod controls;
 pub mod dpi;
 pub mod features;
+pub mod haptics;
 pub mod hidpp;
 pub mod host_switch;
 pub mod lighting;
@@ -32,6 +33,8 @@ pub mod zones;
 pub enum DiagCmd {
     /// Dump every HID++ feature the active device reports.
     Features(features::FeaturesArgs),
+    /// List firmware haptics and optionally preview an advertised waveform.
+    Haptics(haptics::HapticsArgs),
     /// Call one HID++ 2.0 feature with raw parameters and print its answers.
     Hidpp(hidpp::HidppArgs),
     /// Dump HID++ 0x1b04 reprogrammable controls and capability flags.
@@ -69,6 +72,7 @@ impl DiagCmd {
 
         match self {
             Self::Features(args) => features::run(args).await,
+            Self::Haptics(args) => haptics::run(args).await,
             Self::Hidpp(args) => hidpp::run(args).await,
             Self::Controls(args) => controls::run(args).await,
             Self::Battery(args) => battery::run(args).await,

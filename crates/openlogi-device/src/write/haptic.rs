@@ -7,8 +7,8 @@ use hidpp::{
     feature::{
         CreatableFeature,
         haptic_feedback::{
-            HapticConfigFlags, HapticConfiguration, HapticFeedbackFeature, HapticStatus,
-            HapticWaveform, SupportedWaveforms,
+            HapticCapabilities, HapticConfigFlags, HapticConfiguration, HapticFeedbackFeature,
+            HapticIntensity, HapticStatus, HapticWaveform, SupportedWaveforms,
         },
     },
 };
@@ -83,6 +83,74 @@ async fn resolve_feature(
         device.add_feature::<HapticFeedbackFeature>(info.index),
         info.index,
     ))
+}
+
+/// Firmware haptic state read without arming the mouse or changing preferences.
+#[derive(Clone, Copy, Debug)]
+pub struct HapticInfo {
+    /// Device-advertised settings and playable waveform IDs.
+    pub capabilities: HapticCapabilities,
+    /// Whether the firmware has enabled the haptic engine.
+    pub enabled: bool,
+    /// Whether firmware power saving is enabled.
+    pub power_save: bool,
+    /// Current intensity in percent.
+    pub intensity: u8,
+    /// Device status. A non-zero value blocks playback.
+    pub status: HapticStatus,
+}
+
+/// Inspect haptics directly. Unlike interactive ring playback, diagnostics
+/// require a successful status read and never auto-enable haptics.
+/// An explicit intensity updates continuous-level devices and verifies the
+/// result. Passing `None` issues only read requests.
+pub async fn diagnose_haptics(
+    backend: &dyn HidBackend,
+    route: &DeviceRoute,
+    intensity: Option<HapticIntensity>,
+) -> Result<HapticInfo, WriteError> {
+    let index = route.device_index();
+    with_route(backend, route, move |channel| async move {
+        let mut device = open_device(&channel, index).await?;
+        let (feature, _) = resolve_feature(&mut device).await?;
+        inspect_haptics(&feature, intensity).await
+    })
+    .await
+}
+
+async fn inspect_haptics(
+    feature: &HapticFeedbackFeature,
+    intensity: Option<HapticIntensity>,
+) -> Result<HapticInfo, WriteError> {
+    let err = |e| classify_hidpp_error(e, HidppOperation::PlayHaptic, HapticFeedbackFeature::ID);
+    let capabilities = feature.get_capabilities().await.map_err(err)?;
+    let mut config = feature.get_configuration().await.map_err(err)?;
+    let status = feature.get_haptic_status().await.map_err(err)?;
+    if let Some(requested) = intensity.filter(|&level| level != config.intensity) {
+        if capabilities.level_format != 0 {
+            return Err(WriteError::Hidpp(
+                "haptic presets require continuous levels".into(),
+            ));
+        }
+        let before = config.flags;
+        feature
+            .set_configuration(before, requested)
+            .await
+            .map_err(err)?;
+        config = feature.get_configuration().await.map_err(err)?;
+        if config.flags != before || config.intensity != requested {
+            return Err(WriteError::Hidpp(
+                "haptic setting read-back mismatch".into(),
+            ));
+        }
+    }
+    Ok(HapticInfo {
+        capabilities,
+        enabled: config.flags.contains(HapticConfigFlags::ENABLED),
+        power_save: config.flags.contains(HapticConfigFlags::POWER_SAVE),
+        intensity: config.intensity.get(),
+        status,
+    })
 }
 
 /// Resolve the haptic feature on `channel`, read which waveforms it
@@ -666,6 +734,54 @@ mod tests {
         let (result, writes, _) = arm_with(initial, |_| {}).await;
         let repaired = result.expect("the scripted device answers every haptic call");
         (repaired.is_some(), writes)
+    }
+
+    #[tokio::test]
+    async fn preset_only_changes_intensity_and_verifies_the_result() {
+        for normalize in [false, true] {
+            let firmware: fn(&mut [u8; 3]) = if normalize {
+                |data| data[1] = 50
+            } else {
+                |_| {}
+            };
+            let (raw, handle) = stateful_haptics([0x82, 60, 0], firmware, RING_WAVEFORMS);
+            let shared = shared_channel(raw).await;
+            let mut device = open_device(shared.channel(), shared.device_index())
+                .await
+                .unwrap();
+            let (feature, _) = resolve_feature(&mut device).await.unwrap();
+            let level = HapticIntensity::new(45);
+            let result = inspect_haptics(&feature, level).await;
+            if normalize {
+                result.expect_err("firmware ignored exact preset");
+            } else {
+                assert_eq!(result.unwrap().intensity, 45);
+                inspect_haptics(&feature, level).await.unwrap();
+            }
+            assert_eq!(config_writes(&handle), vec![[0x82, 45, 0]]);
+            assert!(plays(&handle).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn inspection_never_arms_or_plays_on_a_disabled_mouse() {
+        let (raw, handle) = stateful_haptics([2, 45, 0], |_| {}, 0x0800_7fff);
+        let shared = shared_channel(raw).await;
+        let mut device = open_device(shared.channel(), shared.device_index())
+            .await
+            .unwrap();
+        let (feature, _) = resolve_feature(&mut device).await.unwrap();
+        let info = inspect_haptics(&feature, None).await.unwrap();
+        assert!(!info.enabled);
+        assert!(info.power_save);
+        assert_eq!(info.intensity, 45);
+        assert!(
+            info.capabilities
+                .waveforms
+                .supports(HapticWaveform::WhisperCollision)
+        );
+        assert!(config_writes(&handle).is_empty());
+        assert!(plays(&handle).is_empty());
     }
 
     #[tokio::test]
