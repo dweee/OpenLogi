@@ -359,58 +359,7 @@ impl Armed {
                 Some(event) = watchers.next() => {
                     running.apply_watcher(event, &inventory_refresh).await;
                 }
-                Some(request) = running.inputs.triggers.recv() => match request {
-                    ActionRequest::ShowActionsRing { device_key, ring } => {
-                        running
-                            .begin_action_ring(device_key.as_deref(), ring.as_deref())
-                            .await;
-                    }
-                    ActionRequest::ActionsRingTriggerReleased => running.release_action_ring(),
-                    ActionRequest::TurnKeypadPage { device_key, turn } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .turn_keypad_page(device_key.as_deref(), turn);
-                    }
-                    ActionRequest::SwitchHost { device_key, slot } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .switch_host_for_action(device_key.as_deref(), slot);
-                    }
-                    ActionRequest::GestureTap { route } => {
-                        running.ring_haptics.play_gesture_tap(route, &running.inputs.ring);
-                    }
-                    ActionRequest::SettingsWritten { route } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .announce_settings_changed(&route);
-                    }
-                    ActionRequest::ActionPerformed { action, device_key } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .announce_action(&action, device_key.as_deref());
-                    }
-                    ActionRequest::GestureHoldStarted { hold, gestures } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .start_gesture_hint(hold, &gestures);
-                    }
-                    ActionRequest::GestureHoldEnded { hold } => {
-                        running.orchestrator.lock().await.end_gesture_hint(hold);
-                    }
-                    ActionRequest::GestureHoldsCanceled => {
-                        running.orchestrator.lock().await.cancel_gesture_hint();
-                    }
-                },
+                Some(request) = running.inputs.triggers.recv() => running.handle_action_request(request).await,
                 Ok(()) = ring.changed() => {
                     running.apply_held_pointer().await;
                 }
@@ -440,6 +389,55 @@ impl Armed {
 }
 
 impl Running {
+    async fn handle_action_request(&mut self, request: ActionRequest) {
+        match request {
+            ActionRequest::ShowActionsRing { device_key, ring } => {
+                self.begin_action_ring(device_key.as_deref(), ring.as_deref())
+                    .await;
+            }
+            ActionRequest::ActionsRingTriggerReleased => self.release_action_ring(),
+            ActionRequest::TurnKeypadPage { device_key, turn } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .turn_keypad_page(device_key.as_deref(), turn);
+            }
+            ActionRequest::SwitchHost { device_key, slot } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .switch_host_for_action(device_key.as_deref(), slot);
+            }
+            ActionRequest::GestureTap { route } => {
+                self.ring_haptics.play_gesture_tap(route, &self.inputs.ring);
+            }
+            ActionRequest::SettingsWritten { route } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .announce_settings_changed(&route);
+            }
+            ActionRequest::ActionPerformed { action, device_key } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .announce_action(&action, device_key.as_deref());
+            }
+            ActionRequest::GestureHoldStarted { hold, gestures } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .start_gesture_hint(hold, &gestures);
+            }
+            ActionRequest::GestureHoldEnded { hold } => {
+                self.orchestrator.lock().await.end_gesture_hint(hold);
+            }
+            ActionRequest::GestureHoldsCanceled => {
+                self.orchestrator.lock().await.cancel_gesture_hint();
+            }
+        }
+    }
+
     /// Retire a terminal hook worker and publish that input capture is no
     /// longer installed. The native callbacks have already been cleared, so
     /// the interval before this check remains pass-through rather than
