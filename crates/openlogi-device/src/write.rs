@@ -90,7 +90,13 @@ pub use litra::{
     encode_command as encode_litra_command, find_litra, litra_model_for_route, matches_litra,
     read_state as read_litra_state, watch as watch_litra,
 };
-pub use onboard::{get_onboard, get_onboard_on};
+pub use onboard::{
+    ButtonDescriptor, Format3Error, MIN_BATTERY_FOR_RADIO_SAVE, OnboardProfileSector,
+    OnboardProfileWriteError, OnboardProfileWriteOptions, OnboardProfileWriteOutcome,
+    OnboardProfilesInfo, crc16_ccitt, get_onboard, get_onboard_on, read_onboard_profile,
+    read_onboard_profile_on, special_code, write_onboard_profile_verified,
+    write_onboard_profile_verified_on,
+};
 pub use openlogi_core::hid::{DisableKeysMask, DisableKeysState};
 pub use openlogi_core::hid::{
     EasySwitchHosts, EasySwitchSlot, HostConnection, HostOsInfo, HostOsKind,
