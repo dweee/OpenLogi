@@ -254,6 +254,7 @@ impl Wanted {
             demand,
         } = core;
         observable.set_virtual_keyboard(virtual_keyboard.status());
+        observable.set_mouse_capture(capture_mouse_events);
         let mut gamepads = Gamepads::new(shared.clone());
         gamepads.sync(&shared.gamepads.borrow());
         observable.set_virtual_gamepads(gamepads.present());
