@@ -358,6 +358,30 @@ these as unverified and requires two identical reads and valid profile
 fields before displaying them. They cannot be edited. User profiles,
 directory sectors and rollback backups still require valid checksums.
 
+### G604 button assignments
+
+Use `--bind` once per button and layer. This example previews G4 as the
+G-Shift trigger, G7 as Copy, and G-Shift + G7 as Paste on Linux or Windows.
+
+```sh
+openlogi diag onboard --device G604 --profile 2 --dry-run \
+  --bind G4=g-shift --bind G7=Ctrl+C --bind shift:G7=Ctrl+V
+```
+
+The preview reads the current profile and shows the proposed result. It
+doesn't test write access or battery readiness. Omitting `--dry-run` writes
+the profile to the mouse with readback verification. A hardware shortcut
+sends the same keys on every computer. Use `Super` or `Cmd` for the USB
+logo key (Command on macOS), and `Ctrl` for Control.
+
+- Choose G3 through G13 in a user profile (1 through 5). OpenLogi requires
+  the G604 model ID and protects G1, G2 and the last left and right click.
+- Use a shortcut or `middle`, `back`, `forward`, `play-pause`, `dpi-shift`,
+  `dpi-up`, `dpi-down`, `cycle-dpi`, `cycle-profile`, `battery` or `disabled`.
+  Use `stock` to reset just that button on that layer to the G604 default.
+- Assign `g-shift` on the primary layer before or alongside shifted actions.
+  The trigger itself cannot have a shifted assignment.
+
 ## Firmware inventory
 
 Run `openlogi firmware check` with the devices awake. It reads firmware

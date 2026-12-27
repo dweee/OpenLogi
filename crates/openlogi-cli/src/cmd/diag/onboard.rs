@@ -4,7 +4,10 @@ use openlogi_hid::{
     ButtonDescriptor, OnboardMode, OnboardProfileSector, OnboardProfileWriteOptions, special_code,
 };
 
-use crate::cmd::diag::select_device;
+use crate::cmd::diag::{online_devices, select_device, select_named_candidate};
+use openlogi_core::binding::G604_LIGHTSPEED;
+
+mod buttons;
 
 #[derive(Debug, Args)]
 pub struct OnboardArgs {
@@ -15,6 +18,12 @@ pub struct OnboardArgs {
     /// a specific format-3 onboard profile sector (e.g. `1`–`5`, or `257` for factory ROM).
     #[arg(long, value_name = "SECTOR")]
     pub profile: Option<u16>,
+    /// Assign a G604 button, e.g. G4=g-shift or shift:G7=Ctrl+C. Repeat for more buttons.
+    #[arg(long, value_name = "[shift:]G#=ACTION", requires_all = ["device", "profile"])]
+    bind: Vec<buttons::Assignment>,
+    /// Preview the edited profile without writing to the device.
+    #[arg(long, requires = "profile")]
+    dry_run: bool,
     /// Update the profile's stored UTF-16LE name (pass empty string to clear).
     #[arg(long, value_name = "NAME", requires = "profile")]
     pub set_name: Option<String>,
@@ -40,7 +49,8 @@ pub struct OnboardArgs {
 
 impl OnboardArgs {
     fn has_write_flags(&self) -> bool {
-        self.set_name.is_some()
+        !self.bind.is_empty()
+            || self.set_name.is_some()
             || self.set_report_rate.is_some()
             || self.set_dpi.is_some()
             || self.set_default_dpi_index.is_some()
@@ -51,7 +61,22 @@ impl OnboardArgs {
 }
 
 pub async fn run(args: OnboardArgs) -> Result<()> {
-    let (route, name) = select_device(args.device.as_deref(), &[0x8100]).await?;
+    let (route, name) = if args.bind.is_empty() {
+        select_device(args.device.as_deref(), &[0x8100]).await?
+    } else {
+        if !matches!(args.profile, Some(1..=5)) {
+            bail!("--bind needs a G604 user profile (1 through 5)");
+        }
+        let devices = online_devices().await?;
+        let query = args
+            .device
+            .as_deref()
+            .filter(|q| !q.trim().is_empty())
+            .context("--bind needs a device name")?;
+        let chosen = select_named_candidate(&devices, query)?;
+        require_g604(chosen.model_key.as_deref())?;
+        (chosen.route.clone(), chosen.name.clone())
+    };
     println!("device: {name} ({route})");
 
     if let Some(sector) = args.profile {
@@ -86,6 +111,14 @@ pub async fn run(args: OnboardArgs) -> Result<()> {
             } else {
                 None
             };
+            if args.dry_run {
+                println!("preview only (no writes)");
+                if let Some(enabled) = set_enabled {
+                    println!("  requested directory enabled: {enabled}");
+                }
+                print_profile_sector(sector, &profile);
+                return Ok(());
+            }
             let outcome = openlogi_hid::write_onboard_profile_verified(
                 &route,
                 sector,
@@ -125,6 +158,13 @@ pub async fn run(args: OnboardArgs) -> Result<()> {
     Ok(())
 }
 
+fn require_g604(key: Option<&str>) -> Result<()> {
+    if !key.is_some_and(|key| G604_LIGHTSPEED.model_keys.contains(&key)) {
+        bail!("--bind needs a confirmed G604 model ID");
+    }
+    Ok(())
+}
+
 fn apply_cli_edits(profile: &mut OnboardProfileSector, args: &OnboardArgs) -> Result<()> {
     if let Some(name) = &args.set_name {
         let next = (!name.is_empty()).then_some(name.as_str());
@@ -142,6 +182,7 @@ fn apply_cli_edits(profile: &mut OnboardProfileSector, args: &OnboardArgs) -> Re
     if let Some(idx) = args.set_shift_dpi_index {
         profile.shifted_dpi_index = idx;
     }
+    buttons::apply(profile, &args.bind)?;
     profile.validate().context("profile validation failed")?;
     Ok(())
 }
@@ -276,6 +317,44 @@ fn format_descriptor(desc: ButtonDescriptor) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_requires_a_named_mouse_a_profile_and_a_known_model() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Command {
+            #[command(flatten)]
+            args: OnboardArgs,
+        }
+        for option in [["--device", "G604"], ["--profile", "1"]] {
+            assert!(
+                Command::try_parse_from(["diag", option[0], option[1], "--bind", "G4=g-shift"])
+                    .is_err()
+            );
+        }
+        let args = Command::try_parse_from([
+            "diag",
+            "--device",
+            "G604",
+            "--profile",
+            "2",
+            "--bind",
+            "G4=g-shift",
+            "--bind",
+            "shift:G5=Alt+Tab",
+            "--dry-run",
+        ])
+        .unwrap()
+        .args;
+        assert!(args.has_write_flags() && args.dry_run);
+        let mut profile = OnboardProfileSector::g604_stock();
+        apply_cli_edits(&mut profile, &args).unwrap();
+        assert_eq!(profile.gshift_buttons[4].encode(), [0x80, 0x02, 4, 43]);
+        assert!(require_g604(None).is_err());
+        assert!(require_g604(Some("G604")).is_err());
+        require_g604(Some("04085")).unwrap();
+        require_g604(Some("0b024")).unwrap();
+    }
 
     #[test]
     fn parses_valid_dpi_lists_and_rejects_out_of_bounds_counts() {
