@@ -104,6 +104,7 @@ impl DiagCmd {
 struct Candidate {
     route: DeviceRoute,
     name: String,
+    model_key: Option<String>,
 }
 
 /// Enumerate inventories and resolve every *online* paired device to a route.
@@ -124,7 +125,14 @@ fn online_candidates(inventory: &DeviceInventory) -> Vec<Candidate> {
                 .codename
                 .clone()
                 .unwrap_or_else(|| format!("Slot {}", paired.slot));
-            candidates.push(Candidate { route, name });
+            candidates.push(Candidate {
+                route,
+                name,
+                model_key: paired
+                    .model_info
+                    .as_ref()
+                    .map(openlogi_core::device::DeviceModelInfo::model_key),
+            });
         } else {
             tracing::warn!(
                 receiver = %inventory.receiver.name,
@@ -145,7 +153,7 @@ fn online_candidates(inventory: &DeviceInventory) -> Vec<Candidate> {
 /// writes to a device must not pick one of them by enumeration order. So is a
 /// chosen route that another online device shares: two Bluetooth-direct
 /// devices with one vendor/product id have one route, whatever their names.
-fn select_named_device(devices: &[Candidate], query: &str) -> Result<(DeviceRoute, String)> {
+fn select_named_candidate<'a>(devices: &'a [Candidate], query: &str) -> Result<&'a Candidate> {
     let needle = query.to_lowercase();
     let matches: Vec<&Candidate> = devices
         .iter()
@@ -172,6 +180,11 @@ fn select_named_device(devices: &[Candidate], query: &str) -> Result<(DeviceRout
             chosen.name
         ));
     }
+    Ok(chosen)
+}
+
+fn select_named_device(devices: &[Candidate], query: &str) -> Result<(DeviceRoute, String)> {
+    let chosen = select_named_candidate(devices, query)?;
     Ok((chosen.route.clone(), chosen.name.clone()))
 }
 
@@ -291,6 +304,7 @@ mod tests {
                 product_id,
             },
             name: name.to_string(),
+            model_key: None,
         }
     }
 
