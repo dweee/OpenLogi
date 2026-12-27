@@ -106,6 +106,8 @@
             ...
           }:
           {
+            # The fork and nixpkgs declare the same programs.openlogi options.
+            disabledModules = [ "programs/openlogi.nix" ];
             imports = [ ./linux/nixos-module.nix ];
             programs.openlogi.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.openlogi;
           };
