@@ -30,6 +30,7 @@
   src,
   git,
   pkg-config,
+  sqlite,
   patchelf,
   versionCheckHook,
   fontconfig,
@@ -76,7 +77,7 @@ let
 
   # GPUI discovers these graphics backends at runtime instead of linking them,
   # so normal fixup cannot infer their store paths. Add only those paths to the
-  # GUI's RUNPATH; linked xkbcommon/xcb/font libraries are fixed up normally.
+  # desktop and overlay RUNPATHs; linked xkbcommon/xcb/font libraries are fixed up normally.
   runtimeLibs = lib.makeLibraryPath [
     libGL
     wayland
@@ -118,6 +119,7 @@ rustPlatform.buildRustPackage {
     };
   };
 
+  env.LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
   env.OPENLOGI_THEMES_DIR = "${gpuiComponentSrc}/themes";
 
   nativeBuildInputs = [
@@ -135,6 +137,7 @@ rustPlatform.buildRustPackage {
   # evdev/hidraw are opened directly. Runtime-selected graphics libraries also
   # appear here when their headers/pkg-config metadata are needed at build time.
   buildInputs = [
+    sqlite # rusqlite reads the Options+ Smart Actions library
     fontconfig # GPUI text rendering (yeslogic-fontconfig-sys)
     freetype # font-kit (freetype-sys)
     libGL # GPUI's OpenGL fallback
@@ -201,7 +204,9 @@ rustPlatform.buildRustPackage {
   '';
 
   postFixup = ''
-    patchelf --add-rpath "${runtimeLibs}" "$out/bin/openlogi-desktop"
+    for binary in openlogi-desktop openlogi-overlay; do
+      patchelf --add-rpath "${runtimeLibs}" "$out/bin/$binary"
+    done
   '';
 
   doInstallCheck = true;
@@ -209,6 +214,9 @@ rustPlatform.buildRustPackage {
   preInstallCheck = ''
     for binary in openlogi openlogi-agent openlogi-desktop openlogi-overlay; do
       test -x "$out/bin/$binary"
+    done
+    for binary in openlogi-desktop openlogi-overlay; do
+      patchelf --print-rpath "$out/bin/$binary" | grep -F -- "${runtimeLibs}"
     done
     test ! -e "$out/bin/openlogi-agent-mock"
     test -f "$out/lib/udev/rules.d/70-openlogi.rules"
