@@ -767,3 +767,43 @@ fn macro_uses_localize_control_names(cx: &mut TestAppContext) {
     }
     rust_i18n::set_locale("en");
 }
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn copied_options_library_is_previewed_before_import(cx: &mut TestAppContext) {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    let (view, visual) = open_window(cx, config());
+    let before = library(visual);
+
+    click(visual, "macros-import");
+    visual.simulate_path_prompt_response(|_| None);
+    visual.run_until_parked();
+    draw(visual);
+    assert!(visual.debug_bounds("macros-import-panel").is_none());
+    assert_eq!(library(visual), before);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("macros.db");
+    let json = br#"{"macro_infos":{"macroInfos":[{"name":"Copied","cards":[{"macro":{"type":"KEYSTROKE","keystroke":{"code":4}}}]}]}}"#;
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE data(_id INTEGER PRIMARY KEY, file BLOB NOT NULL);")
+            .unwrap();
+        db.execute("INSERT INTO data(file) VALUES (?1)", [json.as_slice()])
+            .unwrap();
+    }
+    let original = std::fs::read(&path).unwrap();
+    click(visual, "macros-import");
+    visual.simulate_path_prompt_response(|opts| {
+        assert!(opts.files && !opts.directories && !opts.multiple);
+        Some(vec![path.clone()])
+    });
+    visual.run_until_parked();
+    draw(visual);
+    assert_eq!(listed(&view, visual), ["Copied"]);
+    assert_eq!(library(visual), before);
+    click(visual, "macros-import-confirm");
+    assert!(library(visual).iter().any(|(name, _)| name == "Copied"));
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}

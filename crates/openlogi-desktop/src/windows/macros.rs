@@ -513,23 +513,15 @@ impl MacrosView {
                         view.update(cx, |this, cx| this.request_select(None, window, cx));
                     })
             })
-            // Options+ runs on Windows and macOS only.
-            .when(cfg!(not(target_os = "linux")), |column| {
+            .child({
                 let view = view.clone();
-                column.child(
-                    control_button("macros-import")
-                        .debug_selector(|| "macros-import".into())
-                        .w_full()
-                        .label(tr!("macros.import"))
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| {
-                                this.begin_import(
-                                    crate::services::options_plus::installed_smart_actions,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
+                control_button("macros-import")
+                    .debug_selector(|| "macros-import".into())
+                    .w_full()
+                    .label(tr!("macros.import"))
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, MacrosView::request_import);
+                    })
             })
             .when(names.is_empty(), |list| {
                 list.child(

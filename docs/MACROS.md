@@ -154,8 +154,18 @@ including case.
 
 ### Importing Smart Actions from Logi Options+
 
-**Import from Options+…** in the macro library reads the Smart Actions of the
-Logi Options+ installed for your user account and lists them. Tick the ones
+Choose **Import from Options+…** in the macro library. Windows and macOS
+read the installed library. On Linux, choose a copy of `macros.db` from
+your Windows or Mac account. Look in these folders.
+
+- Windows — `%LOCALAPPDATA%\LogiOptionsPlus`
+- macOS — `~/Library/Application Support/LogiOptionsPlus` (expected location,
+  still unverified)
+
+Quit Options+ before copying the file. If `macros.db-wal` exists, copy it
+alongside the database. Each file can be up to 64 MiB.
+
+OpenLogi previews the Smart Actions before saving anything. Tick the ones
 you want and choose **Import**. Each becomes a saved macro under its Options+
 name; if that name is already in the library, the import is saved as
 `Name (2)` and the existing macro is left alone.
@@ -179,10 +189,6 @@ name; if that name is already in the library, the import is saved as
   `macros.db`, so the import works whether or not Options+ is running.
 - The Options+ file format is undocumented and may change. A Smart Action
   this version cannot read is skipped or listed with the reason.
-
-Options+ runs on Windows and macOS; the button is not shown on Linux. The
-macOS location is taken from where Options+ documents its data and has not
-been tried.
 
 ## Binding a macro
 
