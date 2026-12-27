@@ -64,6 +64,9 @@ pub(crate) enum ReadError {
     /// Options+ keeps no data on this platform, or none was found.
     #[error("no Options+ Smart Action library was found")]
     NotFound,
+    /// The desktop could not open its file chooser.
+    #[error("{0}")]
+    Picker(String),
     #[error("could not copy the Options+ library: {0}")]
     Copy(#[from] std::io::Error),
     /// Options+ wrote to it during every attempt to copy it.
@@ -102,7 +105,7 @@ pub(crate) fn installed_smart_actions() -> Result<Vec<SmartAction>, ReadError> {
 }
 
 /// The Smart Actions in the library at `path`, read from a private copy.
-fn smart_actions_in(path: &Path) -> Result<Vec<SmartAction>, ReadError> {
+pub(crate) fn smart_actions_in(path: &Path) -> Result<Vec<SmartAction>, ReadError> {
     let scratch = tempfile::tempdir()?;
     let copy = scratch.path().join(LIBRARY_FILE);
     let snapshot = settled(|| Snapshot::read(path), SNAPSHOT_PAUSE)?;
@@ -127,7 +130,7 @@ fn smart_actions_in(path: &Path) -> Result<Vec<SmartAction>, ReadError> {
 /// The library's bytes: the database and the write-ahead log beside it,
 /// where recent writes may still sit. The `-shm` file is left out: it is only
 /// an index into the log, which SQLite rebuilds.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
     database: Vec<u8>,
     log: Option<Vec<u8>>,
@@ -135,14 +138,41 @@ struct Snapshot {
 
 impl Snapshot {
     fn read(path: &Path) -> std::io::Result<Self> {
-        let database = std::fs::read(path)?;
-        let log = match std::fs::read(write_ahead_log(path)) {
+        let database = read_library_file(path)?;
+        let log = match read_library_file(&write_ahead_log(path)) {
             Ok(log) => Some(log),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         Ok(Self { database, log })
     }
+}
+
+/// The file picker can point at anything. Avoid reading a device or
+/// allocating two snapshots of an arbitrarily large file.
+fn read_library_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read as _};
+
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let too_large = || Error::new(ErrorKind::InvalidData, "library file exceeds 64 MiB");
+    if metadata.len() > LIMIT {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 /// The write-ahead log SQLite keeps beside the database at `path`.
@@ -664,6 +694,25 @@ mod tests {
         assert_eq!(actions.len(), 4, "the newest row is the library");
         assert_eq!(actions[0].name, "Slot four");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_directory_or_oversized_log_is_rejected_before_import() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Snapshot::read(dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let path = dir.path().join(LIBRARY_FILE);
+        std::fs::write(&path, b"database").unwrap();
+        std::fs::File::create(write_ahead_log(&path))
+            .unwrap()
+            .set_len(65 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            Snapshot::read(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

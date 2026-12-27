@@ -12,7 +12,7 @@ use openlogi_core::binding::KeyMacro;
 use openlogi_core::config::MacroLibraryError;
 
 use super::{MacrosView, Mode, library_error_text};
-use crate::services::options_plus::{ReadError, SmartAction, Unusable};
+use crate::services::options_plus::{self, ReadError, SmartAction, Unusable};
 use crate::state::{AppState, MacroCommitError};
 use crate::ui::components::{MenuRow, control_button};
 use crate::ui::theme::{Palette, Typography as _};
@@ -128,6 +128,36 @@ impl ImportPanel {
 }
 
 impl MacrosView {
+    /// Options+ has no Linux installation. Let the user choose a copy of
+    /// macros.db there, keeping the current editor intact on cancellation.
+    pub(super) fn request_import(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "linux") {
+            self.begin_import(options_plus::installed_smart_actions, cx);
+            return;
+        }
+
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr!("macros.import")),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = picked.await else {
+                return;
+            };
+            let path = match result {
+                Ok(Some(mut paths)) if paths.len() == 1 => Ok(paths.remove(0)),
+                Ok(_) => return,
+                Err(error) => Err(ReadError::Picker(error.to_string())),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.begin_import(move || options_plus::smart_actions_in(&path?), cx);
+            });
+        })
+        .detach();
+    }
+
     /// Open the import panel and read Options+ with `read` on a background
     /// thread: copying and parsing its library can take a while, and the
     /// window must stay responsive meanwhile.
