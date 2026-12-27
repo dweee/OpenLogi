@@ -57,14 +57,14 @@ use openlogi_core::hid::{
 use openlogi_ipc::{
     ActionFeedbackObservation, ActionRingCommandError, ActionRingInvocation, ActionRingNode,
     ActionRingPresentation, AgentRequest, AgentResponse, AgentSnapshot, AgentStatus,
-    BacklightObservation, ChosenLight, ClientKind, ConfigReloadError, FlowIdentity, FlowLinkState,
-    FlowPairTarget, FlowPairingCommandError, FlowPairingFailure, FlowPairingPeer, FlowPairingPhase,
-    FlowPeerStatus, FlowPlatform, FlowStatus, ForegroundApps, FoundDevice, GestureHint,
-    GestureHintObservation, HapticNotificationError, HapticPattern, Identity, InventoryHealth,
-    LockKeyChange, LockKeyObservation, MonitorEvent, Notice, NoticeKind, NoticeObservation,
-    Observation, ObservedLight, PROTOCOL_VERSION, PairingCommandError, PairingFailure,
-    PairingPhase, PairingUpdate, RingObservation, SavedConfig, SavedConfigVerdict, SecureInput,
-    VirtualKeyboardStatus,
+    BacklightObservation, ChosenLight, ClientKind, ConfigReloadError, FlowEdgeOff, FlowIdentity,
+    FlowLinkState, FlowPairTarget, FlowPairingCommandError, FlowPairingFailure, FlowPairingPeer,
+    FlowPairingPhase, FlowPeerStatus, FlowPlatform, FlowStatus, ForegroundApps, FoundDevice,
+    GestureHint, GestureHintObservation, HapticNotificationError, HapticPattern, Identity,
+    InventoryHealth, LockKeyChange, LockKeyObservation, MonitorEvent, Notice, NoticeKind,
+    NoticeObservation, Observation, ObservedLight, PROTOCOL_VERSION, PairingCommandError,
+    PairingFailure, PairingPhase, PairingUpdate, RingObservation, SavedConfig, SavedConfigVerdict,
+    SecureInput, VirtualKeyboardStatus,
 };
 use succession::{Compat, Run};
 
@@ -120,7 +120,7 @@ fn representative_smartshift_status() -> SmartShiftStatus {
 /// unreleased version and leave this pin alone (`crates/openlogi-ipc/AGENTS.md`).
 #[test]
 fn protocol_version_is_pinned() {
-    assert_eq!(PROTOCOL_VERSION, 47);
+    assert_eq!(PROTOCOL_VERSION, 48);
 }
 
 #[test]
@@ -880,7 +880,7 @@ fn agent_snapshot() {
     };
     assert_wire(
         &snapshot,
-        "010001010705302e362e36010000000000000000000000000000\
+        "010001010705302e362e3601000000000000000000000000000000\
          e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     );
 
@@ -891,7 +891,7 @@ fn agent_snapshot() {
     };
     assert_wire(
         &observed,
-        "03010001010705302e362e36010000000000000000000000000000\
+        "03010001010705302e362e3601000000000000000000000000000000\
          e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     );
 }
@@ -903,7 +903,10 @@ fn flow_status() {
     assert_wire(&FlowLinkState::Connected, "00");
     assert_wire(&FlowLinkState::Degraded, "01");
     assert_wire(&FlowLinkState::Lost, "02");
-    assert_wire(&FlowStatus::default(), "000000");
+    assert_wire(&FlowEdgeOff::NoPointer, "00");
+    assert_wire(&FlowEdgeOff::MouseCaptureOff, "01");
+    assert_wire(&FlowEdgeOff::NoMouseHook, "02");
+    assert_wire(&FlowStatus::default(), "00000000");
     assert_wire(
         &FlowStatus {
             enabled: true,
@@ -913,10 +916,11 @@ fn flow_status() {
                 state: FlowLinkState::Degraded,
             }],
             pairing: Some(FlowPairingPhase::Searching),
+            edge_off: Some(FlowEdgeOff::NoPointer),
         },
         "0101046465736b48656432353531393a\
          61626162616261626162616261626162616261626162616261626162616261626162616261626162\
-         616261626162616261626162616261626162616261626162010100",
+         6162616261626162616261626162616261626162616261620101000100",
     );
 }
 
