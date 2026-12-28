@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "upstream": "AprilNEA/OpenLogi",
+  "branch": "master",
+  "track": "branch",
+  "author": {
+    "name": "dave",
+    "email": "git@d.monke.fail"
+  },
+  "required_paths": [
+    "packaging/flake.nix",
+    "packaging/flake.lock"
+  ],
+  "protected_paths": [
+    "flake.lock"
+  ],
+  "matrix": [
+    {
+      "system": "x86_64-linux",
+      "packages": [
+        "openlogi"
+      ],
+      "checks": []
+    }
+  ]
+}
