@@ -283,6 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn diag_features_accepts_optional_device_filter() {
+        let unfiltered = Cli::try_parse_from(["openlogi", "diag", "features"])
+            .expect("unfiltered diag features parses");
+        match unfiltered.cmd.expect("subcommand present") {
+            Command::Diag(DiagCmd::Features(args)) => assert!(args.device.is_none()),
+            other => panic!("expected Diag(Features), got {other:?}"),
+        }
+
+        let filtered = Cli::try_parse_from(["openlogi", "diag", "features", "--device", "G604"])
+            .expect("filtered diag features parses");
+        match filtered.cmd.expect("subcommand present") {
+            Command::Diag(DiagCmd::Features(args)) => {
+                assert_eq!(args.device.as_deref(), Some("G604"));
+            }
+            other => panic!("expected Diag(Features), got {other:?}"),
+        }
+    }
+
+    #[test]
     fn dpi_target_and_device_flags_are_mapped() {
         let cli = Cli::try_parse_from([
             "openlogi",

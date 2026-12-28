@@ -5,7 +5,8 @@ use anyhow::Result;
 use clap::Subcommand;
 use openlogi_hid::{DeviceRoute, FirmwareEntity};
 
-use super::diag::features::{Read, sections};
+use super::diag::MissingReceiverRoute;
+use super::diag::features::{SectionTarget, sections};
 
 #[derive(Debug, Subcommand)]
 pub enum FirmwareCmd {
@@ -29,9 +30,15 @@ impl FirmwareCmd {
         }
         for device in devices {
             println!("{}", device.name.escape_default());
-            match device.read {
-                Read::Tables => inspect(&device.route).await,
-                Read::Hidpp10 => println!("  HID++ 1.0 has no firmware entity table"),
+            match device.target {
+                SectionTarget::Tables(route) => inspect(&route).await,
+                SectionTarget::Hidpp10(_) => println!("  HID++ 1.0 has no firmware entity table"),
+                SectionTarget::MissingReceiverId(missing) => {
+                    println!(
+                        "  route unavailable ({missing}). {}",
+                        MissingReceiverRoute::recovery_hint()
+                    );
+                }
             }
         }
         #[cfg(target_os = "linux")]
