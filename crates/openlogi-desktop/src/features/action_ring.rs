@@ -1873,7 +1873,7 @@ fn item_row(
             pal.control
         })
         .cursor_pointer()
-        .when(!selected, |row| row.hover(|row| row.bg(pal.control_hover)))
+        .pressable_fill(selected, pal)
         .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
         .drag_over::<DraggedRingItem>(|style, _, _, _| {
             style.border_color(theme::accent()).bg(theme::accent_tint())

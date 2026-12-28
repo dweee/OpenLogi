@@ -24,7 +24,7 @@ pub(crate) use self::shortcut_recorder::{Recording, RecordsShortcut, ShortcutRec
 use crate::ui::action::localized_action_label;
 use crate::ui::components::{MenuRow, control_input};
 use crate::ui::section::section_label;
-use crate::ui::theme::{ACCENT_BLUE, Palette, Typography as _};
+use crate::ui::theme::{ACCENT_BLUE, Palette, PressableStyle as _, Typography as _};
 
 mod macro_editor;
 mod shortcut_recorder;
@@ -483,7 +483,7 @@ pub(crate) fn fold_header(
     div()
         .id(gpui::SharedString::from(format!("{id}-row")))
         .rounded(pal.control_radius)
-        .hover(|row| row.bg(pal.control_hover))
+        .pressable_fill(false, pal)
         .child(button)
 }
 
