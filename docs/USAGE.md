@@ -392,6 +392,24 @@ logo key (Command on macOS), and `Ctrl` for Control.
 - Assign `g-shift` on the primary layer before or alongside shifted actions.
   The trigger itself cannot have a shifted assignment.
 
+Some profiles store shifted actions without a G-Shift button, often as a copy
+of the primary layer. Those actions are dormant. Primary edits keep them
+unchanged, and OpenLogi never clears one unless you ask. If the button you
+choose as the trigger has a stored shifted action, the example above is
+refused. This preview clears that action in the same command.
+
+```sh
+openlogi diag onboard --device G604 --profile 2 --dry-run \
+  --bind G4=g-shift --bind shift:G4=disabled \
+  --bind G7=Ctrl+C --bind shift:G7=Ctrl+V
+```
+
+Adding a trigger activates every other stored shifted action, so check the
+`G-Shift buttons` list in the preview first. The last trigger can be removed
+only when no shifted actions remain. G1 and G2 are protected on both layers,
+so if either has a shifted action, you can move the trigger to another button
+but not remove it.
+
 ## Firmware inventory
 
 Run `openlogi firmware check` with the devices awake. It reads firmware
