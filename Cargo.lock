@@ -6096,6 +6096,7 @@ dependencies = [
  "openlogi-inject",
  "openlogi-ipc",
  "openlogi-permissions",
+ "openlogi-ui",
  "rust-i18n",
  "serde_json",
  "succession",
@@ -6527,6 +6528,8 @@ version = "0.9.0"
 dependencies = [
  "gpui-pre",
  "openlogi-core",
+ "rust-i18n",
+ "toml 0.8.23",
 ]
 
 [[package]]

@@ -11,10 +11,9 @@
     windows_subsystem = "windows"
 )]
 
-// `t!` resolves against a backend the invoking crate must generate itself, so
-// both binaries expand `i18n!` over the one catalog in `openlogi-ui` — the same
-// crate this one already depends on for locale negotiation.
-rust_i18n::i18n!("../openlogi-ui/locales", fallback = "en");
+// Wires `t!` to the static catalog compiled once in `openlogi-ui`, avoiding
+// `rust_i18n::i18n!`'s ~26k-insert `HashMap` initializer in each binary.
+rust_i18n::i18n!(fallback = "en", backend = openlogi_ui::i18n::SharedCatalog);
 
 mod action_feedback;
 mod backlight;

@@ -30,11 +30,10 @@ mod pairing;
 mod resume_linux;
 #[cfg(target_os = "windows")]
 mod resume_windows;
-// The shared locale catalogs live in `openlogi-ui`; the negotiation that picks
-// one is `openlogi_core::locale`. `t!` resolves against a backend each binary
-// generates itself, hence the relative path — see
-// `tests::the_shared_catalog_is_wired_up` for why a wrong path is silent.
-rust_i18n::i18n!("../openlogi-ui/locales", fallback = "en");
+// The shared locale catalogs are compiled once in `openlogi-ui::i18n` into
+// static `.rodata` tables; the negotiation that picks one is
+// `openlogi_core::locale`.
+rust_i18n::i18n!(fallback = "en", backend = openlogi_ui::i18n::SharedCatalog);
 mod server;
 mod shutdown;
 mod startup;
