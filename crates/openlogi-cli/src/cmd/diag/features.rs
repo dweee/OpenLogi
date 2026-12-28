@@ -11,6 +11,8 @@ use clap::Args;
 use openlogi_core::device::DeviceInventory;
 use openlogi_hid::{DeviceRoute, FeatureType, FirmwareEntity};
 
+use crate::cmd::firmware::version_label;
+
 use super::{
     Candidate, CandidateRoute, MissingReceiverRoute, online_candidates_from, select_named_candidate,
 };
@@ -197,11 +199,7 @@ impl fmt::Display for FirmwareEntityDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             FirmwareEntity::Readable { index, info } => {
-                write!(
-                    f,
-                    "fw {index}: {:?} {}{:02}.{:02}_B{:04}",
-                    info.kind, info.prefix, info.number, info.revision, info.build
-                )?;
+                write!(f, "fw {index}: {:?} {}", info.kind, version_label(info))?;
                 if let Some(pid) = info.transport_pid {
                     write!(f, " pid={pid:04x}")?;
                 }
@@ -266,6 +264,29 @@ mod tests {
         match entry {
             FirmwareEntity::Readable { info, .. } => info,
             FirmwareEntity::Unreadable { .. } => panic!("entry() builds a readable entity"),
+        }
+    }
+
+    #[test]
+    fn padded_firmware_labels_keep_feature_reports_plain_text() {
+        let mut entity = entry();
+        let fw = info(&mut entity);
+        fw.kind = DeviceEntityType::Softdevice;
+        fw.number = 0;
+        fw.build = 159;
+        fw.active = false;
+        fw.transport_pid = None;
+        fw.transport_specific_info = [0; 7];
+        for (prefix, expected) in [
+            ("\0\0\0", "00.00_B0159"),
+            ("BL\0", "BL00.00_B0159"),
+            ("A\nB", r"A\nB00.00_B0159"),
+        ] {
+            info(&mut entity).prefix = prefix.to_owned();
+            assert_eq!(
+                FirmwareEntityDisplay(&entity).to_string(),
+                format!("fw 1: Softdevice {expected}")
+            );
         }
     }
 

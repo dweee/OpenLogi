@@ -1,0 +1,18 @@
+id: cli-firmware-version-owner
+language: rust
+severity: error
+message: Use crate::cmd::firmware::version_label to keep padded firmware prefixes out of CLI output.
+files:
+  - crates/openlogi-cli/src/**/*.rs
+rule:
+  all:
+    - any:
+        - all:
+            - kind: macro_invocation
+            - regex: '^(?:write|writeln|print|println|format)!\s*\([\s\S]*\.prefix\b[\s\S]*\.revision\b'
+        - pattern: $INFO.prefix.trim_end_matches('\0')
+    - not:
+        inside:
+          kind: function_item
+          regex: 'fn version_label\('
+          stopBy: end

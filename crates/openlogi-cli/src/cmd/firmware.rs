@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use clap::Subcommand;
-use openlogi_hid::{DeviceRoute, FirmwareEntity};
+use openlogi_hid::{DeviceRoute, FirmwareEntity, FirmwareEntityInfo};
 
 use super::diag::MissingReceiverRoute;
 use super::diag::features::{SectionTarget, sections};
@@ -61,6 +61,16 @@ fn interface(id: u16) -> Option<&'static str> {
     }
 }
 
+/// The three-byte prefix can be NUL-padded or entirely absent on a G604.
+/// Keep the numeric version and escape any remaining control characters.
+pub(super) fn version_label(info: &FirmwareEntityInfo) -> String {
+    let prefix = info.prefix.trim_end_matches('\0').escape_default();
+    format!(
+        "{prefix}{:02}.{:02}_B{:04}",
+        info.number, info.revision, info.build
+    )
+}
+
 async fn inspect(route: &DeviceRoute) {
     match openlogi_hid::dump_firmware_entities(route).await {
         Ok(entries) if entries.is_empty() => println!("  no firmware entities reported"),
@@ -68,11 +78,11 @@ async fn inspect(route: &DeviceRoute) {
             for entry in entries {
                 match entry {
                     FirmwareEntity::Readable { index, info } => {
-                        let prefix = info.prefix.trim_end_matches('\0').escape_default();
                         let active = if info.active { " [active]" } else { "" };
                         println!(
-                            "  entity {index} {:?} {prefix}{:02}.{:02}_B{:04}{active}",
-                            info.kind, info.number, info.revision, info.build
+                            "  entity {index} {:?} {}{active}",
+                            info.kind,
+                            version_label(&info)
                         );
                     }
                     FirmwareEntity::Unreadable { index, error } => {
