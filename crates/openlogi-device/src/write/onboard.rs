@@ -493,16 +493,16 @@ async fn check_battery_for_flash_write(
 }
 
 fn check_battery_level(percentage: u8, discharging: bool) -> Result<(), OnboardProfileWriteError> {
-    if percentage > 100 {
-        return Err(OnboardProfileWriteError::UnsafeBattery);
-    }
-    if discharging && percentage < MIN_BATTERY_FOR_RADIO_SAVE {
-        return Err(OnboardProfileWriteError::LowBattery {
+    // This is the safe range for a radio flash write, independent of the
+    // battery warning shown in the UI.
+    match percentage {
+        101.. => Err(OnboardProfileWriteError::UnsafeBattery),
+        0..MIN_BATTERY_FOR_RADIO_SAVE if discharging => Err(OnboardProfileWriteError::LowBattery {
             percentage,
             minimum: MIN_BATTERY_FOR_RADIO_SAVE,
-        });
+        }),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn plan_directory_update(
