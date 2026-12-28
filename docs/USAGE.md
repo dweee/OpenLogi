@@ -25,7 +25,8 @@ same inventory in the GUI.
 openlogi list                 # paired devices: slot, codename, kind, online, battery
 openlogi assets sync          # pre-fetch device renders from the fastest available mirror
 openlogi firmware check       # installed firmware entities and advertised DFU interfaces
-openlogi diag features        # dump every HID++ feature the active device reports
+openlogi diag features        # dump HID++ features and firmware entities for all online devices
+openlogi diag features --device G604  # dump only one matching online device
 openlogi diag controls        # dump reprogrammable controls, their current reporting, and capability flags
 openlogi diag controls --reset # land every control back on native reporting (quit the agent first)
 openlogi diag hidpp --feature 0x1b05 --call 0   # call one HID++ 2.0 feature function with raw parameters
@@ -41,6 +42,15 @@ openlogi diag host-switch --device "MX Master 3S" --host 1   # move a device to 
 
 Running `openlogi` with no subcommand defaults to `list`. Set
 `OPENLOGI_LOG=debug` for verbose tracing in the CLI, GUI, or agent.
+
+`openlogi diag features` lists HID++ 2.0 features and firmware entities.
+HID++ 1.0 devices have no feature table. Use `--device NAME` to limit the
+detailed reads to one device. OpenLogi still enumerates the connected devices.
+A name can be a case-insensitive substring. A unique exact match takes priority.
+
+If several devices match or share the same route, the command stops.
+If OpenLogi cannot read a receiver ID, retry the command. If the problem
+persists, reconnect the receiver and check `openlogi list`.
 
 `openlogi diag pointer-speed` temporarily changes the selected device's pointer scaling. The command attempts to restore and verify the original scaling even when the test write fails. `--device NAME` selects a device; `--target RAW` sets the temporary 8.8 fixed-point value (`256` is 1×). By default, the command halves the current value, or doubles it when the raw value is `1`. Firmware may accept extreme values without clipping. A restoration error means the original speed could not be confirmed.
 

@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use openlogi_hid::{
-    ButtonDescriptor, OnboardMode, OnboardProfileSector, OnboardProfileWriteOptions, special_code,
+    ButtonDescriptor, DeviceRoute, OnboardMode, OnboardProfileSector, OnboardProfileWriteOptions,
+    special_code,
 };
 
-use crate::cmd::diag::{online_devices, select_device, select_named_candidate};
+use crate::cmd::diag::{Candidate, online_devices, select_device, select_named_candidate};
 use openlogi_core::binding::G604_LIGHTSPEED;
 
 mod buttons;
@@ -67,15 +68,13 @@ pub async fn run(args: OnboardArgs) -> Result<()> {
         if !matches!(args.profile, Some(1..=5)) {
             bail!("--bind needs a G604 user profile (1 through 5)");
         }
-        let devices = online_devices().await?;
         let query = args
             .device
             .as_deref()
             .filter(|q| !q.trim().is_empty())
             .context("--bind needs a device name")?;
-        let chosen = select_named_candidate(&devices, query)?;
-        require_g604(chosen.model_key.as_deref())?;
-        (chosen.route.clone(), chosen.name.clone())
+        let devices = online_devices().await?;
+        select_bind_target(&devices, query)?
     };
     println!("device: {name} ({route})");
 
@@ -156,6 +155,12 @@ pub async fn run(args: OnboardArgs) -> Result<()> {
         println!("  profile {}: {name}{enabled}{active}", profile.index);
     }
     Ok(())
+}
+
+fn select_bind_target(devices: &[Candidate], query: &str) -> Result<(DeviceRoute, String)> {
+    let (chosen, route) = select_named_candidate(devices, query)?;
+    require_g604(chosen.model_key.as_deref())?;
+    Ok((route.clone(), chosen.name.clone()))
 }
 
 fn require_g604(key: Option<&str>) -> Result<()> {
@@ -374,5 +379,102 @@ mod tests {
         assert_eq!(hz_to_interval_ms(250).unwrap(), 4);
         assert_eq!(hz_to_interval_ms(125).unwrap(), 8);
         let _ = hz_to_interval_ms(333).unwrap_err();
+    }
+
+    #[test]
+    fn bind_target_selection_reports_missing_route_and_never_switches_on_ambiguity() {
+        use openlogi_core::device::{
+            DeviceInventory, DeviceKind, DeviceModelInfo, DeviceTransports, PairedDevice,
+            ReceiverInfo,
+        };
+        use openlogi_hid::DIRECT_DEVICE_INDEX;
+
+        use crate::cmd::diag::online_candidates_from;
+
+        let g604_model = DeviceModelInfo {
+            entity_count: 1,
+            serial_number: None,
+            unit_id: [0; 4],
+            transports: DeviceTransports::default(),
+            model_ids: [0x4085, 0, 0],
+            extended_model_id: 0,
+        };
+        let g604 = |slot: u8, name: &str| PairedDevice {
+            slot,
+            codename: Some(name.into()),
+            wpid: Some(0x4085),
+            kind: DeviceKind::Mouse,
+            online: true,
+            battery: None,
+            model_info: Some(g604_model.clone()),
+            capabilities: None,
+            settings_revision: 0,
+            hidpp10: false,
+        };
+
+        let missing_only = online_candidates_from(&[DeviceInventory {
+            receiver: ReceiverInfo {
+                name: "Lightspeed Receiver".into(),
+                vendor_id: 0x046d,
+                product_id: 0xc53f,
+                unique_id: None,
+            },
+            paired: vec![g604(1, "G604")],
+        }]);
+        let err = select_bind_target(&missing_only, "G604")
+            .expect_err("onboard --bind must report missing receiver route")
+            .to_string();
+        assert!(err.contains("`G604` is online at slot 1"), "{err}");
+        assert!(err.contains("Lightspeed Receiver"), "{err}");
+        assert!(err.contains("unique ID could not be read"), "{err}");
+
+        let ambiguous = online_candidates_from(&[
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "Lightspeed Receiver".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xc53f,
+                    unique_id: None,
+                },
+                paired: vec![g604(1, "G604")],
+            },
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "G604".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xb024,
+                    unique_id: None,
+                },
+                paired: vec![g604(DIRECT_DEVICE_INDEX, "G604")],
+            },
+        ]);
+        let err = select_bind_target(&ambiguous, "G604")
+            .expect_err("ambiguous G604 must not silently fall back to Bluetooth")
+            .to_string();
+        assert!(
+            err.contains("several online devices match `--device G604`"),
+            "{err}"
+        );
+        assert!(err.contains("receiver ID unavailable"), "{err}");
+        assert!(err.contains("direct 046d:b024"), "{err}");
+
+        let routable = online_candidates_from(&[DeviceInventory {
+            receiver: ReceiverInfo {
+                name: "Lightspeed Receiver".into(),
+                vendor_id: 0x046d,
+                product_id: 0xc53f,
+                unique_id: Some("LSUID".into()),
+            },
+            paired: vec![g604(1, "G604")],
+        }]);
+        let (route, name) = select_bind_target(&routable, "g604").expect("routable G604 resolves");
+        assert_eq!(name, "G604");
+        assert_eq!(
+            route,
+            DeviceRoute::Unifying {
+                receiver_uid: "LSUID".into(),
+                slot: 1,
+            }
+        );
     }
 }
