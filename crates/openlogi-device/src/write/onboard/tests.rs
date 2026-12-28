@@ -378,6 +378,19 @@ async fn directory_mismatch_rolls_back_both_profile_and_directory() {
     assert_eq!(guard.sectors[&0], original_dir);
 }
 
+#[test]
+fn radio_save_accepts_the_threshold_and_rejects_invalid_reports_even_while_charging() {
+    check_battery_level(15, true).unwrap();
+    check_battery_level(100, true).unwrap();
+    check_battery_level(0, false).unwrap();
+    for discharging in [true, false] {
+        assert!(matches!(
+            check_battery_level(101, discharging),
+            Err(OnboardProfileWriteError::UnsafeBattery)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn low_battery_while_discharging_refuses_flash_write() {
     let state = Arc::new(Mutex::new(FakeG604Flash::new()));

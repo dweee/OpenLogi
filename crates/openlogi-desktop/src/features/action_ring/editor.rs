@@ -541,7 +541,7 @@ fn more_actions(
             )),
         )
         .when(open, |more| {
-            more.child(kind_switch(kind, view, pal))
+            more.child(kind_switch(kind, view, cx))
                 .child(own_action_editor(
                     kind,
                     input,
@@ -554,11 +554,8 @@ fn more_actions(
         })
 }
 
-/// The kinds of own-value action, one segment each. The segment showing
-/// takes a quiet fill and an accent edge, so the Action / Appearance tabs
-/// above keep the solid accent as the card's main switch. What the item runs
-/// is the card header's line and the caption's to say, not the switch's.
-fn kind_switch(kind: OwnKind, view: &Entity<ActionRingPanel>, pal: Palette) -> ButtonGroup {
+/// Mark the selected action kind with the same fill as the editor tabs.
+fn kind_switch(kind: OwnKind, view: &Entity<ActionRingPanel>, cx: &App) -> ButtonGroup {
     ButtonGroup::new("ring-own-kind")
         .outline()
         .w_full()
@@ -574,16 +571,7 @@ fn kind_switch(kind: OwnKind, view: &Entity<ActionRingPanel>, pal: Palette) -> B
                 .px_1p5()
                 .label(candidate.label())
                 .selected(kind == candidate)
-                .map(|segment| {
-                    if kind == candidate {
-                        segment
-                            .bg(theme::accent_tint())
-                            .border_color(theme::accent())
-                            .text_color(pal.text_primary)
-                    } else {
-                        segment.text_color(pal.text_muted)
-                    }
-                })
+                .selected_segment(kind == candidate, cx)
                 .on_click(move |_, window, cx| {
                     view.update(cx, |panel, cx| panel.pick_own_kind(candidate, window, cx));
                 })
