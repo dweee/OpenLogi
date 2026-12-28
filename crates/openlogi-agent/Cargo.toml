@@ -30,6 +30,7 @@ openlogi-hid = { path = "../openlogi-hid" }
 openlogi-hook = { path = "../openlogi-hook" }
 openlogi-inject = { path = "../openlogi-inject" }
 openlogi-ipc = { path = "../openlogi-ipc" }
+openlogi-ui = { path = "../openlogi-ui", default-features = false }
 serde_json.workspace = true
 tarpc = { workspace = true }
 interprocess = { workspace = true }
