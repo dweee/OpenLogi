@@ -106,7 +106,7 @@ jobs:
   # the previous one, but this job fails the gate and all build jobs skip.
   should-build:
     name: Should build
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     outputs:
       run: ${{ steps.gate.outputs.run }}
     steps:
@@ -157,7 +157,7 @@ jobs:
     # runner is supported by Rust and Xcode; every bundled Mach-O is checked
     # below before it can ship.
     # The slim image pre-grants the Finder automation create-dmg needs.
-    runs-on: nscloud-macos-tahoe-slim-arm64-6x14
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-macos-tahoe-slim-arm64-6x14' || 'macos-26' }}
     # Bound a stuck brew/linker/notarize hang so it can't hold a PR build slot
     # for the 6-hour runner default (the signed path also notarizes).
     timeout-minutes: 60
@@ -458,7 +458,7 @@ jobs:
     # Both arches build on the x86_64 runner — arm64 as an MSVC cross-compile.
     # Native Arm runners are not an option: artifact-signing-action refuses to
     # run on them, while the signing itself is arch-agnostic over the PE file.
-    runs-on: nscloud-windows-2022-amd64-8x16
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-windows-2022-amd64-8x16' || 'windows-2022' }}
     strategy:
       fail-fast: false
       matrix:
@@ -691,7 +691,7 @@ jobs:
 
   windows-msi:
     name: Windows MSI (${{ matrix.arch }})
-    runs-on: nscloud-windows-2022-amd64-4x8
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-windows-2022-amd64-4x8' || 'windows-2022' }}
     needs: [should-build, windows]
     # `needs` only orders the jobs; this gate runs the MSI legs even when the
     # windows matrix AGGREGATE failed. The by-name artifact download below
@@ -884,10 +884,10 @@ jobs:
           # The native build host defines the oldest GLIBC these binaries can
           # load against. Keep both architectures on the documented 2.35 floor.
           - arch: amd64
-            runner: nscloud-ubuntu-22.04-amd64-8x32
+            runner: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-22.04-amd64-8x32' || 'ubuntu-22.04' }}
             nfpm_sha256: "d6417f99d5fa32bba7a4e007084615d3897651498c2e443118c26b9ec3b698a8"
           - arch: arm64
-            runner: nscloud-ubuntu-22.04-arm64-16x32;linux-on-apple-silicon=true
+            runner: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-22.04-arm64-16x32;linux-on-apple-silicon=true' || 'ubuntu-22.04-arm' }}
             nfpm_sha256: "dc63aa7228ec70490bae67ad3146883055a055639dcf0dffc82fa965bac75a31"
     permissions:
       contents: read
@@ -1028,13 +1028,15 @@ jobs:
         # bwrap needs a privileged runner container for pivot_root.
         include:
           - arch: amd64
-            runner:
-              - nscloud-ubuntu-24.04-amd64-16x32-with-features
-              - namespace-features:container.privileged=true
+            runner: >-
+              ${{ fromJSON(github.repository == 'AprilNEA/OpenLogi'
+              && '["nscloud-ubuntu-24.04-amd64-16x32-with-features", "namespace-features:container.privileged=true"]'
+              || '["ubuntu-24.04"]') }}
           - arch: arm64
-            runner:
-              - nscloud-ubuntu-24.04-arm64-16x32-with-features
-              - namespace-features:linux-on-apple-silicon=true;container.privileged=true
+            runner: >-
+              ${{ fromJSON(github.repository == 'AprilNEA/OpenLogi'
+              && '["nscloud-ubuntu-24.04-arm64-16x32-with-features", "namespace-features:linux-on-apple-silicon=true;container.privileged=true"]'
+              || '["ubuntu-24.04-arm"]') }}
     permissions:
       contents: read
     steps:
@@ -1165,7 +1167,7 @@ jobs:
     name: Build results
     if: ${{ always() }}
     needs: [should-build, macos, windows, windows-msi, linux-packages, linux-flatpak]
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     outputs:
       macos: ${{ needs.macos.result }}
       windows: ${{ needs.windows.result }}
