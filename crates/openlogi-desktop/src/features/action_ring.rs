@@ -1633,7 +1633,9 @@ fn ring_preview(
                     centre
                         .bg(pal.muted)
                         .cursor_pointer()
-                        .on_click(move |_, _, cx| back_view.update(cx, ActionRingPanel::close_folder))
+                        .on_click(move |_, _, cx| {
+                            back_view.update(cx, ActionRingPanel::close_folder);
+                        })
                 })
                 // An `svg` paints only with its own text colour.
                 .child(
@@ -1645,7 +1647,15 @@ fn ring_preview(
                 ),
         )
         .children(items.iter().enumerate().map(|(index, entry)| {
-            slot_button(index, spokes, geometry, entry, selected == Some(index), view, pal)
+            slot_button(
+                index,
+                spokes,
+                geometry,
+                entry,
+                selected == Some(index),
+                view,
+                pal,
+            )
         }))
         .when(items.is_empty(), |preview| {
             preview.child(

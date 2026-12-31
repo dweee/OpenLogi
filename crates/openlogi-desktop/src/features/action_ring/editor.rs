@@ -953,7 +953,12 @@ fn own_action_editor(
             v_flex()
                 .gap_0p5()
                 .debug_selector(move || {
-                    if replacing { "ring-own-replaces" } else { "ring-own-hint" }.into()
+                    if replacing {
+                        "ring-own-replaces"
+                    } else {
+                        "ring-own-hint"
+                    }
+                    .into()
                 })
                 .text_caption()
                 .text_color(pal.text_muted)
