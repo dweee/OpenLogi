@@ -1095,7 +1095,7 @@ mod tests {
         GetFolderFileDescriptorsPacket, GetFormatDataPacket, HIGH_LEVEL_MIME_TYPES, MIME_FILE,
         MIME_IMAGE, MIME_IMAGE_GIF, MIME_TEXT_HTML, MIME_TEXT_PLAIN, MIME_TEXT_RTF, MIME_TEXT_XML,
         SOURCE_OS_MACOS, SYNC_OP_TIMEOUT, deflate_zlib, generate_guid_hex, inflate_zlib_bounded,
-        is_safe_relative_path, normalize_peer_relative_path, resolve_confined_path,
+        is_safe_relative_path, normalize_peer_relative_path,
     };
     use crate::optionsplus::fars::SerializableEnvelope;
 
@@ -1333,6 +1333,8 @@ mod tests {
         // Symlink confinement test on Unix.
         #[cfg(unix)]
         {
+            use super::resolve_confined_path;
+
             let tmp_base = std::env::temp_dir()
                 .join(format!("openlogi-flow-confinement-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp_base);

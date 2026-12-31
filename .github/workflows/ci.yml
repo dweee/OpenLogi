@@ -37,6 +37,10 @@ env:
 # MSRV, which need the memory), 6x14 for macOS. Namespace has no Intel Macs,
 # so the macOS x86_64 tests run on Apple Silicon under Rosetta 2.
 #
+# A fork has no Namespace runners: its jobs would wait 24 hours and be cancelled.
+# Outside AprilNEA/OpenLogi every job uses the closest GitHub-hosted runner and
+# skips the Namespace cache volume.
+#
 # Cache policy:
 # - The Linux compile jobs (clippy, MSRV, rustdoc, tests) each attach their own
 #   Namespace cache volume, tagged per job because a shared one would be
@@ -55,7 +59,7 @@ env:
 jobs:
   fmt:
     name: rustfmt
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     permissions:
       contents: read
     outputs:
@@ -102,7 +106,7 @@ jobs:
 
   typos:
     name: typos
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: crate-ci/typos@8a48f81b6c64dcfea44b3633223084c4be58ac5f # v1.49.0
@@ -113,7 +117,7 @@ jobs:
   # that owns a decision and fails on its ingredients anywhere else.
   ast-grep:
     name: ast-grep
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ast-grep/action@370e627637505696e4365db4a149af9f2311afe8 # v1.4
@@ -126,7 +130,7 @@ jobs:
 
   publish-closure:
     name: publish closure
-    runs-on: nscloud-ubuntu-24.04-amd64-8x16
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-8x16' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -148,7 +152,7 @@ jobs:
   # printer flag here would silently discard that file.
   shell:
     name: shell
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: taiki-e/install-action@v2
@@ -164,10 +168,10 @@ jobs:
   clippy:
     name: clippy
     # Peaked at 86% of 16 GB on 8x16, the most of any Linux job in this file.
-    runs-on:
-      - nscloud-ubuntu-24.04-amd64-8x32-with-cache
-      - nscloud-cache-tag-openlogi-clippy
-      - ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit' }}
+    runs-on: >-
+      ${{ fromJSON(github.repository == 'AprilNEA/OpenLogi'
+      && format('["nscloud-ubuntu-24.04-amd64-8x32-with-cache", "nscloud-cache-tag-openlogi-clippy", "{0}"]', github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit')
+      || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -176,10 +180,12 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: "v0.16.0"
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      - if: github.repository == 'AprilNEA/OpenLogi'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
       - name: Bound the cached target directory
+        if: github.repository == 'AprilNEA/OpenLogi'
         run: if [ "$(du -sm target | cut -f1)" -gt "$CACHED_TARGET_LIMIT_MB" ]; then find target -mindepth 1 -delete; fi
       - run: |
           sudo apt-get update
@@ -212,13 +218,13 @@ jobs:
       matrix:
         include:
           - os: macos
-            runner: nscloud-macos-tahoe-arm64-6x14
+            runner: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-macos-tahoe-arm64-6x14' || 'macos-26' }}
           # 32 GB: on 8x16 a rustc in this check was killed by signal 9.
           - os: linux
-            runner:
-              - nscloud-ubuntu-24.04-amd64-8x32-with-cache
-              - nscloud-cache-tag-openlogi-msrv-linux
-              - ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit' }}
+            runner: >-
+              ${{ fromJSON(github.repository == 'AprilNEA/OpenLogi'
+              && format('["nscloud-ubuntu-24.04-amd64-8x32-with-cache", "nscloud-cache-tag-openlogi-msrv-linux", "{0}"]', github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit')
+              || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99
@@ -240,11 +246,11 @@ jobs:
             gcc g++ clang libfontconfig-dev libwayland-dev \
             libxkbcommon-x11-dev libx11-xcb-dev \
             libssl-dev libzstd-dev pkg-config
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && github.repository == 'AprilNEA/OpenLogi'
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && github.repository == 'AprilNEA/OpenLogi'
         name: Bound the cached target directory
         run: if [ "$(du -sm target | cut -f1)" -gt "$CACHED_TARGET_LIMIT_MB" ]; then find target -mindepth 1 -delete; fi
       - run: cargo check --workspace --all-targets
@@ -255,20 +261,22 @@ jobs:
 
   docs:
     name: rustdoc (non-GUI crates)
-    runs-on:
-      - nscloud-ubuntu-24.04-amd64-8x16-with-cache
-      - nscloud-cache-tag-openlogi-rustdoc
-      - ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit' }}
+    runs-on: >-
+      ${{ fromJSON(github.repository == 'AprilNEA/OpenLogi'
+      && format('["nscloud-ubuntu-24.04-amd64-8x16-with-cache", "nscloud-cache-tag-openlogi-rustdoc", "{0}"]', github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit')
+      || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: "v0.16.0"
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      - if: github.repository == 'AprilNEA/OpenLogi'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
       - name: Bound the cached target directory
+        if: github.repository == 'AprilNEA/OpenLogi'
         run: if [ "$(du -sm target | cut -f1)" -gt "$CACHED_TARGET_LIMIT_MB" ]; then find target -mindepth 1 -delete; fi
       - run: |
           sudo apt-get update
@@ -299,20 +307,22 @@ jobs:
     # A formatting failure must not suppress tests after successful path detection.
     if: ${{ !cancelled() && needs.fmt.outputs.tests == 'true' }}
     name: tests (linux)
-    runs-on:
-      - nscloud-ubuntu-24.04-amd64-8x16-with-cache
-      - nscloud-cache-tag-openlogi-tests-linux
-      - ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit' }}
+    runs-on: >-
+      ${{ fromJSON(github.repository == 'AprilNEA/OpenLogi'
+      && format('["nscloud-ubuntu-24.04-amd64-8x16-with-cache", "nscloud-cache-tag-openlogi-tests-linux", "{0}"]', github.event_name == 'push' && github.ref == 'refs/heads/master' && 'nscloud-cache-allow-commit-from-master' || 'nscloud-cache-exp-do-not-commit')
+      || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: "v0.16.0"
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      - if: github.repository == 'AprilNEA/OpenLogi'
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
       - name: Bound the cached target directory
+        if: github.repository == 'AprilNEA/OpenLogi'
         run: if [ "$(du -sm target | cut -f1)" -gt "$CACHED_TARGET_LIMIT_MB" ]; then find target -mindepth 1 -delete; fi
       - run: |
           sudo apt-get update
@@ -330,7 +340,7 @@ jobs:
     # A formatting failure must not suppress tests after successful path detection.
     if: ${{ !cancelled() && needs.fmt.outputs.tests == 'true' }}
     name: tests (macos, ${{ matrix.arch }})
-    runs-on: nscloud-macos-tahoe-arm64-6x14
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-macos-tahoe-arm64-6x14' || 'macos-26' }}
     strategy:
       fail-fast: false
       matrix:
@@ -378,7 +388,7 @@ jobs:
     # A formatting failure must not suppress tests after successful path detection.
     if: ${{ !cancelled() && needs.fmt.outputs.tests == 'true' }}
     name: tests (windows)
-    runs-on: nscloud-windows-2022-amd64-8x16
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-windows-2022-amd64-8x16' || 'windows-2022' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -395,7 +405,7 @@ jobs:
 
   cargo-deny:
     name: cargo-deny
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     env:
       # cargo-deny calls `rustc -vV` through cargo metadata but does not compile.
       # This job deliberately skips the sccache setup used by compilation jobs.
@@ -418,7 +428,7 @@ jobs:
 
   clippy-windows:
     name: clippy (windows)
-    runs-on: nscloud-windows-2022-amd64-8x16
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-windows-2022-amd64-8x16' || 'windows-2022' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -448,7 +458,7 @@ jobs:
   # a hook can be skipped. Same cache key as `tests (macos)`.
   clippy-macos:
     name: clippy (macos)
-    runs-on: nscloud-macos-tahoe-arm64-6x14
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-macos-tahoe-arm64-6x14' || 'macos-26' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -467,7 +477,7 @@ jobs:
 
   wasm:
     name: wasm (portable crates)
-    runs-on: nscloud-ubuntu-24.04-amd64-8x16
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-8x16' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -520,7 +530,7 @@ jobs:
       - clippy-windows
       - clippy-macos
       - wasm
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: ${{ github.repository == 'AprilNEA/OpenLogi' && 'nscloud-ubuntu-24.04-amd64-2x4' || 'ubuntu-24.04' }}
     permissions: {}
     steps:
       - name: Summarize
