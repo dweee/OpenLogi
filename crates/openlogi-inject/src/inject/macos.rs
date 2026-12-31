@@ -46,6 +46,11 @@ mod browser;
 mod dock;
 #[expect(
     unsafe_code,
+    reason = "IOHIDUserDevice creation and report delivery are unsafe IOKit calls"
+)]
+mod hid_user_device;
+#[expect(
+    unsafe_code,
     reason = "Text Input Source Services and UCKeyTranslate have no objc2 bindings"
 )]
 mod keyboard_layout;
@@ -84,13 +89,15 @@ mod virtual_keyboard;
 use app_services::symbol as app_services_symbol;
 pub(super) use browser::ax_browser_navigate;
 use dock::{app_expose, launchpad, mission_control, show_desktop};
+pub(super) use hid_user_device::{HidUserDevice, Identity};
 use keyboard_layout::layout_key;
 use keycode::hid_usage_to_macos;
 pub(super) use keycode::pressed_usage;
 use menu_shortcut::{MenuPress, MenuShortcut};
 use scroll::dispatch_scroll;
-pub use scroll::zoom_gesture_engaged;
-pub(super) use scroll::{post_phased_scroll, post_scroll, post_smooth_scroll};
+pub(super) use scroll::{
+    post_phased_scroll, post_scroll, post_smooth_scroll, zoom_gesture_engaged,
+};
 pub(super) use spaces::{natural_scrolling, set_desktop_switch};
 use spaces::{next_desktop, previous_desktop};
 use symbolic_hotkey::{capture_region, screenshot};
@@ -524,15 +531,51 @@ fn text_events(text: &str, vk: u16) -> Option<Vec<CGEvent>> {
 /// Press a key chord described by a `KeyCombo` modifier bitmask + virtual
 /// keycode. Used by the workflow sequencer's `PressKey` step.
 pub(super) fn press_combo(combo: &KeyCombo) {
+    if let Some(vk) = combo_key(combo) {
+        post_key(vk, combo_flags(combo));
+    }
+}
+
+/// Tap `combo`'s key with its modifiers carried only as event flags, for a
+/// user who is physically holding those modifiers. No modifier key goes down
+/// or up: [`press_combo`] would release them as it finishes, and that synthetic
+/// release ends the user's own hold for the rest of the system.
+///
+/// As [`type_text`] does, the tap runs under the held-chord lock, skips a key
+/// a held chord keeps down, and builds both edges before posting either.
+pub(super) fn tap_under_held_modifiers(combo: &KeyCombo) {
+    super::with_held_modifiers(|_| {
+        let Some(vk) = combo_key(combo) else {
+            return;
+        };
+        if held_key_down(vk) {
+            tracing::debug!(vk, "a held chord keeps the tapped key down — tap skipped");
+            return;
+        }
+        let flags = combo_flags(combo);
+        let (Some(down), Some(up)) = (
+            key_event(vk, flags, KeyPhase::Down),
+            key_event(vk, flags, KeyPhase::Up),
+        ) else {
+            return;
+        };
+        post_synthetic_keyboard_cg_event(&down);
+        post_synthetic_keyboard_cg_event(&up);
+    });
+}
+
+/// The key `combo` presses under the user's keyboard layout, or `None`, with
+/// a warning, for a usage macOS has no key for.
+fn combo_key(combo: &KeyCombo) -> Option<u16> {
     // Super is Command on macOS, so it selects a layout's Command layer too.
-    let Some(vk) = key_for(combo.key(), combo.has_command() || combo.has_super()) else {
+    let vk = key_for(combo.key(), combo.has_command() || combo.has_super());
+    if vk.is_none() {
         tracing::warn!(
             usage = combo.key().code(),
             "shortcut usage has no macOS mapping"
         );
-        return;
-    };
-    post_key(vk, combo_flags(combo));
+    }
+    vk
 }
 
 /// The key that types `usage`'s character under the user's keyboard layout;

@@ -20,6 +20,7 @@
 
 use super::action::{Action, WorkflowStep};
 use super::key_combo::KeyCombo;
+use super::key_macro::KeyMacro;
 
 /// What firing an [`Action`] should do, independent of platform.
 ///
@@ -80,7 +81,8 @@ pub enum Effect<'a> {
     ///
     /// [`Action::HoldModifier`] is here because the agent holds its modifiers
     /// for the lifetime of the press (`openlogi_inject::press_hold_modifier`),
-    /// so a one-shot dispatch has nothing to post.
+    /// so a one-shot dispatch has nothing to post. [`Action::GamepadButton`]
+    /// likewise (`openlogi_inject::press_gamepad_hold`).
     AgentSide,
 }
 
@@ -204,8 +206,8 @@ pub enum NativeAction {
 }
 
 /// A power-user scripting escape hatch, borrowed from the originating
-/// [`Action::RunAppleScript`], [`Action::RunShellCommand`], or
-/// [`Action::Workflow`].
+/// [`Action::RunAppleScript`], [`Action::RunShellCommand`],
+/// [`Action::Workflow`], [`Action::Macro`], or [`Action::SavedMacro`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Script<'a> {
     /// Run an AppleScript source string. macOS-only; other backends warn.
@@ -214,6 +216,13 @@ pub enum Script<'a> {
     ShellCommand(&'a str),
     /// Run an ordered sequence of workflow steps.
     Workflow(&'a [WorkflowStep]),
+    /// Play a timed keyboard macro. It sits with the scripts because it is
+    /// dispatched like one: off the caller's thread, by the
+    /// platform-independent sequencer rather than by a backend.
+    Macro(&'a KeyMacro),
+    /// Play the macro the host registered under this name; see
+    /// [`Action::SavedMacro`].
+    SavedMacro(&'a str),
 }
 
 impl Action {
@@ -285,17 +294,19 @@ impl Action {
             | Action::EasySwitchChannel2
             | Action::EasySwitchChannel3
             | Action::ShowActionsRing
+            | Action::ShowNamedActionsRing(_)
             | Action::PreviousKeypadPage
             | Action::NextKeypadPage
             | Action::OpenApplication(_)
-            | Action::HoldModifier(_) => Effect::AgentSide,
+            | Action::HoldModifier(_)
+            | Action::GamepadButton(_) => Effect::AgentSide,
 
             Action::ScrollUp => Effect::Scroll { dx: 0, dy: 1 },
             Action::ScrollDown => Effect::Scroll { dx: 0, dy: -1 },
             Action::HorizontalScrollLeft => Effect::Scroll { dx: -1, dy: 0 },
             Action::HorizontalScrollRight => Effect::Scroll { dx: 1, dy: 0 },
 
-            Action::CustomShortcut(combo) => Effect::Key(combo),
+            Action::CustomShortcut(shortcut) => Effect::Key(shortcut.combo()),
             Action::HoldShortcut(combo) | Action::TapKeyHoldingModifiers(combo) => {
                 Effect::HeldKey(combo)
             }
@@ -304,6 +315,8 @@ impl Action {
             Action::RunAppleScript(src) => Effect::Script(Script::AppleScript(src)),
             Action::RunShellCommand(cmd) => Effect::Script(Script::ShellCommand(cmd)),
             Action::Workflow(steps) => Effect::Script(Script::Workflow(steps)),
+            Action::Macro(key_macro) => Effect::Script(Script::Macro(key_macro)),
+            Action::SavedMacro(name) => Effect::Script(Script::SavedMacro(name)),
         }
     }
 }

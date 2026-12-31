@@ -8,6 +8,8 @@
 //! the agent owns the device's HID channel and the device leaves this
 //! computer's radio link after the write.
 
+use std::fmt;
+
 use anyhow::{Result, anyhow};
 use clap::Subcommand;
 use openlogi_core::device::DeviceInventory;
@@ -17,6 +19,7 @@ pub mod battery;
 pub mod controls;
 pub mod dpi;
 pub mod features;
+pub mod haptics;
 pub mod hidpp;
 pub mod host_switch;
 pub mod lighting;
@@ -30,11 +33,14 @@ pub mod zones;
 
 #[derive(Debug, Subcommand)]
 pub enum DiagCmd {
-    /// Dump every HID++ feature the active device reports.
+    /// Show HID++ features for all online devices or one named device.
     Features(features::FeaturesArgs),
+    /// List firmware haptics and optionally preview an advertised waveform.
+    Haptics(haptics::HapticsArgs),
     /// Call one HID++ 2.0 feature with raw parameters and print its answers.
     Hidpp(hidpp::HidppArgs),
-    /// Dump HID++ 0x1b04 reprogrammable controls and capability flags.
+    /// Dump HID++ 0x1b04 reprogrammable controls with their current reporting
+    /// state; `--reset` lands every control back on native first.
     Controls(controls::ControlsArgs),
     /// Read the raw battery report (0x1004, 0x1000, or 0x1F20 fields).
     Battery(battery::BatteryArgs),
@@ -69,6 +75,7 @@ impl DiagCmd {
 
         match self {
             Self::Features(args) => features::run(args).await,
+            Self::Haptics(args) => haptics::run(args).await,
             Self::Hidpp(args) => hidpp::run(args).await,
             Self::Controls(args) => controls::run(args).await,
             Self::Battery(args) => battery::run(args).await,
@@ -94,42 +101,134 @@ impl DiagCmd {
     }
 }
 
-/// One online, paired device discovered during enumeration, already resolved to
-/// the [`DeviceRoute`] needed to talk to it. Builds a Bolt route when the device
-/// is behind a receiver, a direct route otherwise (USB cable / Bluetooth).
-struct Candidate {
-    route: DeviceRoute,
-    name: String,
+/// Details of an online paired device on a receiver whose unique ID was not
+/// read during enumeration, so no safe [`DeviceRoute`] can be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::cmd) struct MissingReceiverRoute {
+    pub(in crate::cmd) receiver_name: String,
+    pub(in crate::cmd) vendor_id: u16,
+    pub(in crate::cmd) product_id: u16,
+    pub(in crate::cmd) slot: u8,
 }
 
-/// Enumerate inventories and resolve every *online* paired device to a route.
+impl MissingReceiverRoute {
+    /// Actionable recovery guidance when a receiver's unique ID was missing.
+    pub(in crate::cmd) const fn recovery_hint() -> &'static str {
+        "Retry the command. If the problem persists, reconnect the receiver and check `openlogi list`."
+    }
+}
+
+impl fmt::Display for MissingReceiverRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "slot {} on {} {:04x}:{:04x}, receiver ID unavailable",
+            self.slot, self.receiver_name, self.vendor_id, self.product_id
+        )
+    }
+}
+
+/// How an online paired device can (or cannot) be addressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::cmd) enum CandidateRoute {
+    /// A concrete route resolved by [`DeviceRoute::for_slot`].
+    Resolved(DeviceRoute),
+    /// Online on a receiver slot whose receiver unique ID was not read.
+    MissingReceiverId(MissingReceiverRoute),
+}
+
+impl CandidateRoute {
+    fn resolved(&self) -> Option<&DeviceRoute> {
+        match self {
+            Self::Resolved(route) => Some(route),
+            Self::MissingReceiverId(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for CandidateRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Resolved(route) => write!(f, "{route}"),
+            Self::MissingReceiverId(missing) => write!(f, "{missing}"),
+        }
+    }
+}
+
+/// One online, paired device discovered during enumeration, with either its
+/// resolved [`DeviceRoute`] or why a safe route could not be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    route: CandidateRoute,
+    name: String,
+    model_key: Option<String>,
+    hidpp10: bool,
+}
+
+/// Enumerate inventories and collect every *online* paired device.
 async fn online_devices() -> Result<Vec<Candidate>> {
     let inventories = openlogi_hid::enumerate().await?;
+    Ok(online_candidates_from(&inventories))
+}
+
+/// Collect every *online* paired device from `inventories` in enumeration order.
+///
+/// Online devices whose receiver unique ID was unreadable are kept with
+/// [`CandidateRoute::MissingReceiverId`] instead of dropped, so named
+/// diagnostics report an accurate route error and never guess another device.
+fn online_candidates_from(inventories: &[DeviceInventory]) -> Vec<Candidate> {
     let mut out = Vec::new();
-    for inventory in &inventories {
+    for inventory in inventories {
         out.extend(online_candidates(inventory));
     }
-    Ok(out)
+    out
 }
 
 fn online_candidates(inventory: &DeviceInventory) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     for paired in inventory.paired.iter().filter(|paired| paired.online) {
-        if let Some(route) = DeviceRoute::for_slot(inventory, paired.slot) {
-            let name = paired
-                .codename
-                .clone()
-                .unwrap_or_else(|| format!("Slot {}", paired.slot));
-            candidates.push(Candidate { route, name });
+        let name = paired
+            .codename
+            .clone()
+            .unwrap_or_else(|| format!("Slot {}", paired.slot));
+        let route = if let Some(route) = DeviceRoute::for_slot(inventory, paired.slot) {
+            CandidateRoute::Resolved(route)
         } else {
             tracing::warn!(
                 receiver = %inventory.receiver.name,
                 slot = paired.slot,
-                "skipping online device without a resolvable route"
+                "online device has no resolvable route (receiver unique ID unavailable)"
             );
-        }
+            CandidateRoute::MissingReceiverId(MissingReceiverRoute {
+                receiver_name: inventory.receiver.name.clone(),
+                vendor_id: inventory.receiver.vendor_id,
+                product_id: inventory.receiver.product_id,
+                slot: paired.slot,
+            })
+        };
+        candidates.push(Candidate {
+            route,
+            name,
+            model_key: paired
+                .model_info
+                .as_ref()
+                .map(openlogi_core::device::DeviceModelInfo::model_key),
+            hidpp10: paired.hidpp10,
+        });
     }
     candidates
+}
+
+fn missing_route_err(name: &str, missing: &MissingReceiverRoute) -> anyhow::Error {
+    anyhow!(
+        "`{name}` is online at slot {} on {} ({:04x}:{:04x}), but has no safe route \
+         because the receiver's unique ID could not be read.\n  {}",
+        missing.slot,
+        missing.receiver_name,
+        missing.vendor_id,
+        missing.product_id,
+        MissingReceiverRoute::recovery_hint()
+    )
 }
 
 /// The one device in `devices` whose name contains `query`,
@@ -137,11 +236,17 @@ fn online_candidates(inventory: &DeviceInventory) -> Vec<Candidate> {
 ///
 /// When several names contain it, the one whose whole name equals `query`
 /// wins, so "MX Master 3S" still picks that mouse beside an "MX Master 3S for
-/// Mac". Any other ambiguity is an error that lists the matches: a diag that
-/// writes to a device must not pick one of them by enumeration order. So is a
-/// chosen route that another online device shares: two Bluetooth-direct
-/// devices with one vendor/product id have one route, whatever their names.
-fn select_named_device(devices: &[Candidate], query: &str) -> Result<(DeviceRoute, String)> {
+/// Mac". Any other ambiguity is an error that lists the matches: a diag must
+/// not pick one of them by enumeration order, and an online device without a
+/// safe route still participates in matching so it is never silently skipped
+/// in favour of another device. A chosen route that another online device
+/// shares is likewise refused: two Bluetooth-direct devices with one
+/// vendor/product id have one route, whatever their names.
+fn select_named_candidate<'a>(
+    devices: &'a [Candidate],
+    query: &str,
+) -> Result<(&'a Candidate, &'a DeviceRoute)> {
+    anyhow::ensure!(!query.trim().is_empty(), "--device needs a name");
     let needle = query.to_lowercase();
     let matches: Vec<&Candidate> = devices
         .iter()
@@ -158,17 +263,30 @@ fn select_named_device(devices: &[Candidate], query: &str) -> Result<(DeviceRout
             }
         }
     };
-    let sharing: Vec<&Candidate> = devices.iter().filter(|c| c.route == chosen.route).collect();
+    let route = match &chosen.route {
+        CandidateRoute::Resolved(route) => route,
+        CandidateRoute::MissingReceiverId(missing) => {
+            return Err(missing_route_err(&chosen.name, missing));
+        }
+    };
+    let sharing: Vec<&Candidate> = devices
+        .iter()
+        .filter(|c| c.route.resolved() == Some(route))
+        .collect();
     if sharing.len() > 1 {
         let list = candidate_list(&sharing);
         return Err(anyhow!(
-            "several online devices share the route {}:\n{list}\n  \
+            "several online devices share the route {route}:\n{list}\n  \
              it cannot address `{}` alone; no operation was attempted.",
-            chosen.route,
             chosen.name
         ));
     }
-    Ok((chosen.route.clone(), chosen.name.clone()))
+    Ok((chosen, route))
+}
+
+fn select_named_device(devices: &[Candidate], query: &str) -> Result<(DeviceRoute, String)> {
+    let (chosen, route) = select_named_candidate(devices, query)?;
+    Ok((route.clone(), chosen.name.clone()))
 }
 
 fn candidate_list(candidates: &[&Candidate]) -> String {
@@ -193,7 +311,7 @@ pub(crate) fn select_inventory_device(
     inventories: &[DeviceInventory],
     query: &str,
 ) -> Result<(DeviceRoute, String)> {
-    let devices: Vec<Candidate> = inventories.iter().flat_map(online_candidates).collect();
+    let devices = online_candidates_from(inventories);
     select_named_device(&devices, query)
 }
 
@@ -216,18 +334,48 @@ fn no_match_err(devices: &[Candidate], query: Option<&str>) -> anyhow::Error {
     }
 }
 
+fn select_first_routable(devices: &[Candidate]) -> Result<(DeviceRoute, String)> {
+    if let Some((route, name)) = devices.iter().find_map(|c| {
+        c.route
+            .resolved()
+            .map(|route| (route.clone(), c.name.clone()))
+    }) {
+        return Ok((route, name));
+    }
+    match devices {
+        [] => Err(no_match_err(&[], None)),
+        [only] => match &only.route {
+            CandidateRoute::MissingReceiverId(missing) => {
+                Err(missing_route_err(&only.name, missing))
+            }
+            CandidateRoute::Resolved(_) => unreachable!("resolved candidate handled above"),
+        },
+        several => {
+            let refs: Vec<&Candidate> = several.iter().collect();
+            let list = candidate_list(&refs);
+            Err(anyhow!(
+                "online HID++ devices were found, but none has a safe route because \
+                 the receiver's unique ID could not be read:\n{list}\n  {}",
+                MissingReceiverRoute::recovery_hint()
+            ))
+        }
+    }
+}
+
 /// Pick the device a diag should run against.
 ///
 /// Selection order:
 /// 1. If `query` is set, the one online device whose name contains it
 ///    (case-insensitive), as [`select_named_device`] decides — ambiguous
-///    matches are refused.
-/// 2. Else, if `required_features` is non-empty, the first online device whose
-///    HID++ feature table exposes *any* of them. This is what stops a
-///    mouse-only diag (DPI, SmartShift) from picking a paired keyboard when
-///    several devices are online — a real hazard on Bluetooth-direct setups
-///    where each device enumerates as its own inventory.
-/// 3. Else, the first online device (the original behaviour).
+///    matches and online devices lacking a safe route are refused.
+/// 2. Else, if `required_features` is non-empty, the first online routable
+///    device whose HID++ feature table exposes *any* of them. This is what
+///    stops a mouse-only diag (DPI, SmartShift) from picking a paired keyboard
+///    when several devices are online — a real hazard on Bluetooth-direct
+///    setups where each device enumerates as its own inventory.
+/// 3. Else, the first online routable device (the original behaviour), or an
+///    actionable missing-route error if online devices exist only on receivers
+///    without a readable unique ID.
 pub(crate) async fn select_device(
     query: Option<&str>,
     required_features: &[u16],
@@ -240,10 +388,13 @@ pub(crate) async fn select_device(
 
     if !required_features.is_empty() {
         for c in &devices {
-            match dump_features(&c.route).await {
+            let Some(route) = c.route.resolved() else {
+                continue;
+            };
+            match dump_features(route).await {
                 Ok(entries) => {
                     if entries.iter().any(|e| required_features.contains(&e.id)) {
-                        return Ok((c.route.clone(), c.name.clone()));
+                        return Ok((route.clone(), c.name.clone()));
                     }
                 }
                 Err(e) => {
@@ -252,7 +403,7 @@ pub(crate) async fn select_device(
                     tracing::warn!(
                         "skipping {} ({}): feature probe failed: {e:#}",
                         c.name,
-                        c.route
+                        route
                     );
                 }
             }
@@ -262,11 +413,7 @@ pub(crate) async fn select_device(
         // fires against a concrete device.
     }
 
-    devices
-        .into_iter()
-        .next()
-        .map(|c| (c.route, c.name))
-        .ok_or_else(|| no_match_err(&[], None))
+    select_first_routable(&devices)
 }
 
 #[cfg(test)]
@@ -277,16 +424,20 @@ mod tests {
     use openlogi_hid::{DIRECT_DEVICE_INDEX, DeviceRoute};
 
     use super::{
-        Candidate, no_match_err, online_candidates, select_inventory_device, select_named_device,
+        Candidate, CandidateRoute, MissingReceiverRoute, no_match_err, online_candidates,
+        online_candidates_from, select_first_routable, select_inventory_device,
+        select_named_device,
     };
 
     fn candidate(name: &str, product_id: u16) -> Candidate {
         Candidate {
-            route: DeviceRoute::Direct {
+            route: CandidateRoute::Resolved(DeviceRoute::Direct {
                 vendor_id: 0x046d,
                 product_id,
-            },
+            }),
             name: name.to_string(),
+            model_key: None,
+            hidpp10: false,
         }
     }
 
@@ -330,6 +481,15 @@ mod tests {
         assert!(err.contains("could not pick a device automatically"));
         assert!(err.contains("pass --device <name> to choose one"));
         assert!(err.contains("MX Master 3S"));
+    }
+
+    #[test]
+    fn a_blank_filter_cannot_select_the_only_online_device() {
+        let devices = [candidate("G604", 0xb024)];
+        for blank in ["", "  "] {
+            let error = select_named_device(&devices, blank).unwrap_err();
+            assert!(error.to_string().contains("--device needs a name"));
+        }
     }
 
     #[test]
@@ -394,10 +554,141 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_receiver_route_is_ignored() {
-        let inventory = inventory(0xc547, None, vec![paired(2, "G502 X Plus", true)]);
+    fn unresolved_receiver_route_is_retained_with_missing_receiver_metadata() {
+        let inventory = inventory(0xc53f, None, vec![paired(1, "G604", true)]);
+        let candidates = online_candidates(&inventory);
 
-        assert!(online_candidates(&inventory).is_empty());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].name, "G604");
+        assert_eq!(
+            candidates[0].route,
+            CandidateRoute::MissingReceiverId(MissingReceiverRoute {
+                receiver_name: "Test device".into(),
+                vendor_id: 0x046d,
+                product_id: 0xc53f,
+                slot: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn named_selection_reports_actionable_error_for_online_device_missing_receiver_id() {
+        let inventories = [
+            inventory(0xc53f, None, vec![paired(1, "G604", true)]),
+            inventory(
+                0xc548,
+                Some("bolt-uid"),
+                vec![paired(1, "MX Master 3S", true)],
+            ),
+        ];
+        let devices = online_candidates_from(&inventories);
+
+        let err = select_named_device(&devices, "g604")
+            .expect_err("online device without receiver UID must report missing route")
+            .to_string();
+
+        assert!(err.contains("`G604` is online at slot 1"), "{err}");
+        assert!(err.contains("046d:c53f"), "{err}");
+        assert!(err.contains("unique ID could not be read"), "{err}");
+        assert!(err.contains("openlogi list"), "{err}");
+        assert!(!err.contains("no online device matches"), "{err}");
+
+        // Unrelated routable devices remain selectable.
+        let (route, name) =
+            select_named_device(&devices, "mx master 3s").expect("other device still resolves");
+        assert_eq!(name, "MX Master 3S");
+        assert_eq!(
+            route,
+            DeviceRoute::Bolt {
+                receiver_uid: "bolt-uid".into(),
+                slot: 1,
+            }
+        );
+
+        // Agent-inventory selection (`diag host-switch`) shares the same error.
+        let host_switch_err = select_inventory_device(&inventories, "G604")
+            .expect_err("inventory selection must report missing receiver ID")
+            .to_string();
+        assert!(
+            host_switch_err.contains("`G604` is online at slot 1"),
+            "{host_switch_err}"
+        );
+        assert!(
+            host_switch_err.contains("unique ID could not be read"),
+            "{host_switch_err}"
+        );
+    }
+
+    #[test]
+    fn missing_route_device_participates_in_ambiguity_and_never_switches_to_another() {
+        let same_name = online_candidates_from(&[
+            inventory(0xc53f, None, vec![paired(1, "G604", true)]),
+            inventory(
+                0xb024,
+                None,
+                vec![paired(DIRECT_DEVICE_INDEX, "G604", true)],
+            ),
+        ]);
+        let err = select_named_device(&same_name, "G604")
+            .expect_err("two online G604s must stay ambiguous")
+            .to_string();
+        assert!(
+            err.contains("several online devices match `--device G604`"),
+            "{err}"
+        );
+        assert!(err.contains("receiver ID unavailable"), "{err}");
+        assert!(err.contains("direct 046d:b024"), "{err}");
+
+        let prefix_match = online_candidates_from(&[
+            inventory(0xc53f, None, vec![paired(1, "G604", true)]),
+            inventory(0xc547, Some("ls-uid"), vec![paired(2, "G502 X Plus", true)]),
+        ]);
+        let err = select_named_device(&prefix_match, "G")
+            .expect_err("unroutable match must not be dropped to pick another device")
+            .to_string();
+        assert!(
+            err.contains("several online devices match `--device G`"),
+            "{err}"
+        );
+        assert!(err.contains("G604"), "{err}");
+        assert!(err.contains("G502 X Plus"), "{err}");
+
+        let exact_missing = online_candidates_from(&[
+            inventory(0xc53f, None, vec![paired(1, "G604", true)]),
+            inventory(
+                0xb024,
+                None,
+                vec![paired(DIRECT_DEVICE_INDEX, "G604 LIGHTSPEED", true)],
+            ),
+        ]);
+        let err = select_named_device(&exact_missing, "G604")
+            .expect_err("exact match without safe route must fail instead of falling back")
+            .to_string();
+        assert!(err.contains("`G604` is online at slot 1"), "{err}");
+        assert!(err.contains("unique ID could not be read"), "{err}");
+    }
+
+    #[test]
+    fn unfiltered_fallback_reports_missing_route_when_only_unroutable_devices_are_online() {
+        let single =
+            online_candidates_from(&[inventory(0xc53f, None, vec![paired(1, "G604", true)])]);
+        let err = select_first_routable(&single)
+            .expect_err("sole online device without route must fail")
+            .to_string();
+        assert!(err.contains("`G604` is online at slot 1"), "{err}");
+        assert!(err.contains("unique ID could not be read"), "{err}");
+
+        let multiple = online_candidates_from(&[inventory(
+            0xc53f,
+            None,
+            vec![paired(1, "G604", true), paired(2, "G915", true)],
+        )]);
+        let err = select_first_routable(&multiple)
+            .expect_err("multiple unroutable devices must report missing receiver ID")
+            .to_string();
+        assert!(err.contains("none has a safe route"), "{err}");
+        assert!(err.contains("G604"), "{err}");
+        assert!(err.contains("G915"), "{err}");
     }
 
     #[test]
@@ -413,10 +704,10 @@ mod tests {
         assert_eq!(candidates[0].name, "G502 X Plus");
         assert_eq!(
             candidates[0].route,
-            DeviceRoute::Unifying {
+            CandidateRoute::Resolved(DeviceRoute::Unifying {
                 receiver_uid: "receiver-uid".into(),
                 slot: 4,
-            }
+            })
         );
     }
 
@@ -432,12 +723,19 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(
             candidates[0].route,
-            DeviceRoute::Direct {
+            CandidateRoute::Resolved(DeviceRoute::Direct {
                 vendor_id: 0x046d,
                 product_id: 0xc095,
-            }
+            })
         );
-        assert_eq!(candidates[0].route.device_index(), DIRECT_DEVICE_INDEX);
+        assert_eq!(
+            candidates[0]
+                .route
+                .resolved()
+                .expect("direct route resolved")
+                .device_index(),
+            DIRECT_DEVICE_INDEX
+        );
     }
 
     #[test]

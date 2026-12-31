@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use openlogi_flow::generated as proto;
 use openlogi_hook::{
-    DesktopPoint as HookPoint, DisplayBounds, PointerProbe, PointerState, WarpError,
+    DesktopPoint as HookPoint, DisplayBounds, EdgeSide as HookEdgeSide, ExposedEdge as HookEdge,
+    PointerProbe, PointerState, WarpError,
 };
 use tokio::sync::mpsc as async_mpsc;
 use tracing::{debug, warn};
@@ -65,6 +66,19 @@ pub(crate) trait Pointer {
     fn displays(&mut self) -> Vec<DisplayBounds>;
     /// Move the cursor.
     fn warp(&mut self, to: HookPoint) -> Result<(), WarpError>;
+    /// Keep the cursor observable on these exposed edges. Sessions that read
+    /// the cursor wherever it is ignore them; Wayland sees it only over a
+    /// surface kept on each.
+    fn set_armed_edges(&mut self, _edges: &[HookEdge]) {}
+    /// Take the notice that the cursor left every armed edge since the last
+    /// call. `false` where the cursor is read wherever it is.
+    fn take_departure(&mut self) -> bool {
+        false
+    }
+    /// Whether [`Self::state`] reports the held modifier keys.
+    fn reads_modifiers(&self) -> bool {
+        true
+    }
 }
 
 impl Pointer for PointerProbe {
@@ -78,6 +92,18 @@ impl Pointer for PointerProbe {
 
     fn warp(&mut self, to: HookPoint) -> Result<(), WarpError> {
         Self::warp(self, to)
+    }
+
+    fn set_armed_edges(&mut self, edges: &[HookEdge]) {
+        Self::set_armed_edges(self, edges);
+    }
+
+    fn take_departure(&mut self) -> bool {
+        Self::take_departure(self)
+    }
+
+    fn reads_modifiers(&self) -> bool {
+        Self::reads_modifiers(self)
     }
 }
 
@@ -109,23 +135,20 @@ pub(crate) struct PointerThread {
 }
 
 impl PointerThread {
-    /// Start the thread on this session's pointer. Crossings go to
-    /// `crossings`; one that does not fit is dropped.
-    pub(crate) fn spawn(crossings: async_mpsc::Sender<EdgeCrossing>) -> std::io::Result<Self> {
-        Self::spawn_with(PointerProbe::connect, crossings)
-    }
-
     /// Start the thread on this session's pointer, or with `probe` off on
-    /// no pointer at all, as in a session that has no probe. Such a thread
-    /// exits at once and drops `crossings`.
+    /// no pointer at all, as in a session that has no probe. Crossings go to
+    /// `crossings`; one that does not fit is dropped. The thread tells
+    /// `found` whether it opened a pointer before it reads anything; one
+    /// without a pointer then exits and drops `crossings`.
     pub(crate) fn start(
         probe: bool,
         crossings: async_mpsc::Sender<EdgeCrossing>,
+        found: impl FnOnce(bool) + Send + 'static,
     ) -> std::io::Result<Self> {
         if probe {
-            Self::spawn(crossings)
+            Self::spawn_with(PointerProbe::connect, crossings, found)
         } else {
-            Self::spawn_with(|| None::<PointerProbe>, crossings)
+            Self::spawn_with(|| None::<PointerProbe>, crossings, found)
         }
     }
 
@@ -133,6 +156,7 @@ impl PointerThread {
     fn spawn_with<P, F>(
         connect: F,
         crossings: async_mpsc::Sender<EdgeCrossing>,
+        found: impl FnOnce(bool) + Send + 'static,
     ) -> std::io::Result<Self>
     where
         P: Pointer,
@@ -144,7 +168,9 @@ impl PointerThread {
         let join = thread::Builder::new()
             .name("openlogi-flow-pointer".to_owned())
             .spawn(move || {
-                let Some(pointer) = connect() else {
+                let pointer = connect();
+                found(pointer.is_some());
+                let Some(pointer) = pointer else {
                     warn!("Flow cannot read the pointer in this session; edge handoff is off");
                     return;
                 };
@@ -259,6 +285,8 @@ struct PointerLoop<P> {
     edges: ExposedEdges,
     detector: EdgeDetector,
     gate_open: bool,
+    /// Whether the session's missing modifier keys were already reported.
+    modifier_warning: bool,
     next_refresh: Duration,
 }
 
@@ -273,15 +301,27 @@ impl<P: Pointer> PointerLoop<P> {
             settings: PointerSettings::default(),
             edges,
             gate_open: true,
+            modifier_warning: false,
             next_refresh: now + GEOMETRY_REFRESH,
         }
     }
 
     fn configure(&mut self, settings: PointerSettings) {
-        if settings.sides != self.settings.sides {
+        let sides_changed = settings.sides != self.settings.sides;
+        if sides_changed {
             self.detector = EdgeDetector::new(self.edges.clone(), settings.sides, self.params);
         }
         self.settings = settings;
+        if sides_changed {
+            self.arm_edges();
+        }
+        if settings.require_modifier && !self.modifier_warning && !self.pointer.reads_modifiers() {
+            self.modifier_warning = true;
+            warn!(
+                "Flow cannot read the modifier keys in this session; with \
+                 require_modifier set, no edge handoff will fire"
+            );
+        }
     }
 
     const fn next_refresh(&self) -> Duration {
@@ -307,12 +347,16 @@ impl<P: Pointer> PointerLoop<P> {
         }
         self.edges = edges;
         self.detector.set_edges(self.edges.clone());
+        self.arm_edges();
     }
 
     /// Read the pointer once and feed the detector.
     fn sample(&mut self, now: Duration) -> Option<EdgeCrossing> {
         if self.settings.sides == ArmedSides::NONE {
             return None;
+        }
+        if self.pointer.take_departure() {
+            self.detector.release();
         }
         let Some(state) = self.pointer.state() else {
             // Without a position the approach cannot continue, and a pending
@@ -351,8 +395,31 @@ impl<P: Pointer> PointerLoop<P> {
         }) {
             // The jump is not motion: start the next approach from here.
             Ok(()) => self.detector.set_edges(self.edges.clone()),
+            Err(WarpError::Immovable) => debug!("this session cannot place the cursor"),
             Err(error) => warn!(%error, "Flow could not place the cursor"),
         }
+    }
+
+    /// Hand the pointer the armed edges, for the sessions that see the cursor
+    /// only over a surface kept on each.
+    fn arm_edges(&mut self) {
+        let edges: Vec<HookEdge> = EdgeSide::ALL
+            .iter()
+            .filter(|side| self.settings.sides.contains(**side))
+            .flat_map(|side| self.edges.for_side(*side))
+            .map(|segment| HookEdge {
+                side: match segment.side() {
+                    EdgeSide::Left => HookEdgeSide::Left,
+                    EdgeSide::Right => HookEdgeSide::Right,
+                    EdgeSide::Top => HookEdgeSide::Top,
+                    EdgeSide::Bottom => HookEdgeSide::Bottom,
+                },
+                coordinate: segment.coordinate(),
+                start: segment.start(),
+                end: segment.end(),
+            })
+            .collect();
+        self.pointer.set_armed_edges(&edges);
     }
 }
 

@@ -334,9 +334,13 @@ macro_rules! derive_action_icon {
                     | Action::Workflow(_)
                     | Action::HoldShortcut(_)
                     | Action::TapKeyHoldingModifiers(_)
-                    | Action::HoldModifier(_) => Self::Keyboard,
+                    | Action::HoldModifier(_)
+                    | Action::Macro(_)
+                    | Action::SavedMacro(_) => Self::Keyboard,
                     Action::RunAppleScript(_) | Action::RunShellCommand(_) => Self::Terminal,
                     Action::OpenApplication(_) => Self::Applications,
+                    Action::GamepadButton(_) => Self::Mouse,
+                    Action::ShowNamedActionsRing(_) => Self::Grid,
                 }
             }
         }

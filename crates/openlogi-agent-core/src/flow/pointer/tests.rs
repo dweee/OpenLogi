@@ -3,7 +3,10 @@ use std::time::{Duration, Instant};
 
 use openlogi_core::config::KeyModifiers;
 use openlogi_flow::generated as proto;
-use openlogi_hook::{DesktopPoint as HookPoint, DisplayBounds, PointerState, WarpError};
+use openlogi_hook::{
+    DesktopPoint as HookPoint, DisplayBounds, EdgeSide as HookEdgeSide, ExposedEdge as HookEdge,
+    PointerState, WarpError,
+};
 use tokio::sync::mpsc;
 
 use super::{
@@ -11,6 +14,15 @@ use super::{
     exposed_edges,
 };
 use crate::flow::edge::{ArmedSides, DesktopPoint, EdgeSide};
+
+/// What the session's window system withholds from a client: Wayland lets a
+/// client neither place the cursor nor read the held keys.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Session {
+    #[default]
+    Desktop,
+    Wayland,
+}
 
 #[derive(Default)]
 struct FakeState {
@@ -21,6 +33,15 @@ struct FakeState {
     control: bool,
     displays: Vec<DisplayBounds>,
     warps: Vec<(f64, f64)>,
+    /// The edges the thread last armed.
+    edges: Vec<HookEdge>,
+    /// Whether the next read reports the cursor leaving every armed edge, as
+    /// a Wayland pointer does once it is off its edge surfaces.
+    departure: bool,
+    /// Whether the cursor is on no armed edge, where the pointer cannot say
+    /// where it is.
+    gone: bool,
+    session: Session,
 }
 
 /// A pointer whose state the test sets, shared with the thread under test.
@@ -34,8 +55,8 @@ impl Fake {
         fake
     }
 
-    fn update(&self, change: impl FnOnce(&mut FakeState)) {
-        change(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    fn update<R>(&self, change: impl FnOnce(&mut FakeState) -> R) -> R {
+        change(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn set_displays(&self, displays: &[(f64, f64, f64, f64)]) {
@@ -56,7 +77,21 @@ impl Fake {
         self.update(|state| {
             state.position = (x, y);
             state.control = control;
+            state.gone = false;
         });
+    }
+
+    /// The cursor left every armed edge, as a Wayland pointer reports once it
+    /// is off its edge surfaces.
+    fn hide(&self) {
+        self.update(|state| {
+            state.gone = true;
+            state.departure = true;
+        });
+    }
+
+    fn edges(&self) -> Vec<HookEdge> {
+        self.update(|state| state.edges.clone())
     }
 
     fn warps(&self) -> Vec<(f64, f64)> {
@@ -71,6 +106,9 @@ impl Fake {
 impl Pointer for Fake {
     fn state(&mut self) -> Option<PointerState> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.gone {
+            return None;
+        }
         let position = state.position;
         if let Some(caught_up) = state.catch_up.take() {
             state.position = caught_up;
@@ -96,8 +134,23 @@ impl Pointer for Fake {
     }
 
     fn warp(&mut self, to: HookPoint) -> Result<(), WarpError> {
+        if self.update(|state| state.session == Session::Wayland) {
+            return Err(WarpError::Immovable);
+        }
         self.update(|state| state.warps.push((to.x, to.y)));
         Ok(())
+    }
+
+    fn reads_modifiers(&self) -> bool {
+        self.update(|state| state.session != Session::Wayland)
+    }
+
+    fn set_armed_edges(&mut self, edges: &[HookEdge]) {
+        self.update(|state| state.edges = edges.to_vec());
+    }
+
+    fn take_departure(&mut self) -> bool {
+        self.update(|state| std::mem::take(&mut state.departure))
     }
 }
 
@@ -252,6 +305,42 @@ fn place_moves_the_cursor_to_the_entry_point() {
     assert_eq!(fake.warps(), [(2.0, 50.0)]);
 }
 
+/// No Wayland client can place the cursor: the arrival leaves it where it is,
+/// and an approach in progress keeps its dwell.
+#[test]
+fn a_session_that_cannot_place_the_cursor_keeps_the_approach() {
+    let fake = Fake::with_displays(ONE_DISPLAY);
+    fake.at(99.5, 50.0, false);
+    fake.update(|state| state.session = Session::Wayland);
+    let mut state = PointerLoop::new(fake.clone(), Duration::ZERO);
+    state.configure(right_edge(false));
+    assert!(state.sample(Duration::ZERO).is_none());
+    state.place(&entry(proto::Side::Right, 0.5));
+    assert!(fake.warps().is_empty());
+    assert!(
+        state.sample(ms(260)).is_some(),
+        "the dwell restarted as if the cursor had moved"
+    );
+}
+
+/// A Wayland pointer cannot report the modifier keys, so a required one never
+/// opens the gate; the thread says so once.
+#[test]
+fn a_required_modifier_never_opens_on_a_pointer_that_cannot_read_keys() {
+    let fake = Fake::with_displays(ONE_DISPLAY);
+    fake.update(|state| state.session = Session::Wayland);
+    fake.at(99.5, 50.0, false);
+    let mut state = PointerLoop::new(fake.clone(), Duration::ZERO);
+    assert!(!state.modifier_warning);
+    state.configure(right_edge(true));
+    assert!(state.modifier_warning, "the session was not reported");
+    assert!(state.sample(ms(0)).is_none());
+    assert!(
+        state.sample(ms(260)).is_none(),
+        "a crossing fired without a readable Control"
+    );
+}
+
 /// An arrival at a corner must not touch the neighboring edge: sliding along
 /// it would start a dwell and send the devices on to another peer.
 #[test]
@@ -286,7 +375,12 @@ fn the_thread_reports_a_dwell_crossing_and_stops_on_request() {
         let fake = fake.clone();
         move || Some(fake)
     };
-    let thread = PointerThread::spawn_with(connect, sender).expect("spawn the pointer thread");
+    let (found_tx, found) = std::sync::mpsc::channel();
+    let thread = PointerThread::spawn_with(connect, sender, move |found| {
+        let _ = found_tx.send(found);
+    })
+    .expect("spawn the pointer thread");
+    assert_eq!(found.recv_timeout(Duration::from_secs(5)), Ok(true));
     thread.configure(right_edge(false));
     let waker = thread.waker();
 
@@ -324,7 +418,8 @@ fn a_cursor_resting_on_the_edge_crosses_after_one_wake() {
         let fake = fake.clone();
         move || Some(fake)
     };
-    let thread = PointerThread::spawn_with(connect, sender).expect("spawn the pointer thread");
+    let thread =
+        PointerThread::spawn_with(connect, sender, |_| {}).expect("spawn the pointer thread");
     thread.configure(right_edge(false));
     // Let the thread take the settings before the one motion it sees.
     std::thread::sleep(ms(100));
@@ -357,7 +452,8 @@ fn the_thread_reads_again_after_motion_stops() {
         let fake = fake.clone();
         move || Some(fake)
     };
-    let thread = PointerThread::spawn_with(connect, sender).expect("spawn the pointer thread");
+    let thread =
+        PointerThread::spawn_with(connect, sender, |_| {}).expect("spawn the pointer thread");
     thread.configure(right_edge(false));
     // Let the thread take the settings before the one motion it sees.
     std::thread::sleep(ms(100));
@@ -382,9 +478,82 @@ fn the_thread_reads_again_after_motion_stops() {
 #[test]
 fn a_thread_without_a_pointer_exits_and_ignores_commands() {
     let (sender, _crossings) = mpsc::channel(1);
-    let thread =
-        PointerThread::spawn_with(|| None::<Fake>, sender).expect("spawn the pointer thread");
+    let (found_tx, found) = std::sync::mpsc::channel();
+    let thread = PointerThread::spawn_with(
+        || None::<Fake>,
+        sender,
+        move |found| {
+            let _ = found_tx.send(found);
+        },
+    )
+    .expect("spawn the pointer thread");
+    assert_eq!(found.recv_timeout(Duration::from_secs(5)), Ok(false));
     thread.configure(right_edge(false));
     thread.waker().moved();
     thread.stop();
+}
+
+/// Wayland sees the cursor only over a surface kept on each armed edge, so the
+/// thread hands the pointer those edges whenever the armed sides or the layout
+/// change.
+#[test]
+fn the_pointer_gets_the_armed_edges_when_the_sides_or_the_layout_change() {
+    let fake = Fake::with_displays(ONE_DISPLAY);
+    let mut state = PointerLoop::new(fake.clone(), Duration::ZERO);
+    assert!(fake.edges().is_empty(), "nothing is armed yet");
+
+    state.configure(right_edge(false));
+    let right = HookEdge {
+        side: HookEdgeSide::Right,
+        coordinate: 100.0,
+        start: 0.0,
+        end: 100.0,
+    };
+    assert_eq!(fake.edges(), [right]);
+
+    state.configure(right_edge(true));
+    assert_eq!(fake.edges(), [right], "the armed sides did not change");
+
+    fake.set_displays(&[(0.0, 0.0, 200.0, 50.0)]);
+    state.refresh(GEOMETRY_REFRESH);
+    assert_eq!(
+        fake.edges(),
+        [HookEdge {
+            side: HookEdgeSide::Right,
+            coordinate: 200.0,
+            start: 0.0,
+            end: 50.0,
+        }]
+    );
+
+    state.configure(PointerSettings::default());
+    assert!(fake.edges().is_empty(), "no side is armed any more");
+}
+
+/// On Wayland a cursor that stays on the edge after a crossing stays latched
+/// until it leaves the edge surfaces; only that lets the next approach through.
+#[test]
+fn a_departure_rearms_the_detector_for_a_cursor_back_on_the_edge() {
+    let fake = Fake::with_displays(ONE_DISPLAY);
+    let mut state = PointerLoop::new(fake.clone(), Duration::ZERO);
+    state.configure(right_edge(false));
+
+    fake.at(99.5, 50.0, false);
+    assert!(state.sample(ms(0)).is_none());
+    state.sample(ms(300)).expect("the cursor dwelt on the edge");
+    assert!(
+        state.sample(ms(600)).is_none(),
+        "a cursor still on the edge does not cross again"
+    );
+
+    fake.hide();
+    assert!(state.sample(ms(700)).is_none());
+    fake.at(99.5, 50.0, false);
+    assert!(
+        state.sample(ms(800)).is_none(),
+        "the way back onto the edge has not dwelt yet"
+    );
+    state
+        .sample(ms(1_100))
+        .expect("the cursor dwelt on the edge again");
 }

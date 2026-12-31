@@ -63,7 +63,6 @@ mod request;
 
 #[cfg(target_os = "macos")]
 pub(crate) use launch::agent_binary_path;
-pub use launch::mark_suite_quitting;
 use launch::spawn_agent;
 use link::{ConnectionEvent, ConnectionOwner};
 use reflex::SpawnReflex;
@@ -1328,6 +1327,7 @@ mod tests {
                 hid_open_failures: false,
                 secure_input: openlogi_ipc::SecureInput::Off,
                 virtual_keyboard: openlogi_ipc::VirtualKeyboardStatus::Unsupported,
+                virtual_gamepads: Vec::new(),
             },
             inventory: Vec::new(),
             standalone: Vec::new(),

@@ -80,10 +80,11 @@ use devices::{
     VOLATILE_REAPPLY_CONFIRM_RETRIES, assignments_changed, build_devices, bump_settings_epoch,
     carry_lifecycle_budgets, changed_follower_cookies, changed_force_sensing,
     config_keeps_os_layout, configured_dpi, configured_force_sensing, configured_report_rate,
-    configured_wheel_mode, host_switch_links, is_hidpp_device, keeps_os_layout, main_wheel_divert,
-    newly_kept_os_layouts, os_layout_appeared, pick_current, plan_disabled_keys_recovery,
-    plan_reapply, published_inventories, reconnect_follower_cookies, same_device_lifecycle,
-    saved_speed, settings_moved, stable_id, wheel_inverted,
+    configured_wheel_mode, gesture_haptic_route, host_switch_links, is_hidpp_device,
+    keeps_os_layout, main_wheel_divert, newly_kept_os_layouts, os_layout_appeared, pick_current,
+    plan_disabled_keys_recovery, plan_reapply, preferred_device, published_inventories,
+    reconnect_follower_cookies, same_device_lifecycle, saved_speed, settings_moved, stable_id,
+    wheel_inverted,
 };
 
 /// The minimal per-device facts the agent needs: the config key (binding /
@@ -188,6 +189,9 @@ pub struct SharedHandles {
     pub linked_host_switch: LinkedHostSwitch,
     /// The online lights to watch for changes made on the light itself.
     pub watched_lights: WatchedLights,
+    /// The virtual gamepads the config switches on, one per mouse
+    /// ([`Config::virtual_gamepads`]): the agent keeps exactly these present.
+    pub gamepads: watch::Receiver<Arc<Vec<GamepadPlan>>>,
     /// Orders every path's Fn-lock writes per keyboard.
     fn_lock_order: WriteOrder,
     /// Orders the GUI's report-rate writes and the reconnect reapply's per
@@ -753,6 +757,7 @@ pub struct Orchestrator {
     key_display_specs_tx: watch::Sender<Arc<Vec<KeyDisplaySpec>>>,
     host_switch_links_tx: watch::Sender<Arc<Vec<HostSwitchLink>>>,
     watched_lights_tx: watch::Sender<Arc<Vec<WatchedLight>>>,
+    gamepads_tx: watch::Sender<Arc<Vec<GamepadPlan>>>,
     shared: SharedHandles,
     /// The state the GUI observes. Every mutator below that changes one of its
     /// facts republishes here, so the cell cannot go stale behind a new code
@@ -886,7 +891,9 @@ impl Orchestrator {
         let (key_display_specs_tx, key_display_specs) = watch::channel(Arc::new(Vec::new()));
         let (host_switch_links_tx, host_switch_links) = watch::channel(Arc::new(Vec::new()));
         let (watched_lights_tx, watched_lights) = watch::channel(Arc::new(Vec::new()));
+        let (gamepads_tx, gamepads) = watch::channel(Arc::new(Vec::new()));
         openlogi_inject::set_desktop_switch(desktop_switch(&config.app_settings));
+        openlogi_inject::set_macro_library(config.macros.clone());
         let receiver_access = ReceiverAccess::default();
         let flow = FlowController::new(
             &config.flow,
@@ -919,6 +926,7 @@ impl Orchestrator {
             linked_host_switch: LinkedHostSwitch::new(&host_switch_links),
             host_switch_links,
             watched_lights,
+            gamepads,
             fn_lock_order: WriteOrder::default(),
             report_rate_order: WriteOrder::default(),
             pointer_speeds: Arc::default(),
@@ -966,6 +974,7 @@ impl Orchestrator {
             key_display_specs_tx,
             host_switch_links_tx,
             watched_lights_tx,
+            gamepads_tx,
             shared,
             observable,
             low_battery: LowBatteryWatch::default(),
@@ -1082,6 +1091,7 @@ impl Orchestrator {
             // names a link its capture session is not on.
             selected_route: selected.and_then(|device| device.route.clone()),
             shift_bindings,
+            wheel_zoom: key.and_then(|key| self.config.wheel_zoom_for(key)),
             ..HookMaps::default()
         }
     }
@@ -1380,7 +1390,24 @@ impl Orchestrator {
         publish_arc_if_changed(&self.watched_lights_tx, self.watched_lights());
         self.publish_lights();
         publish_arc_if_changed(&self.key_display_specs_tx, self.key_display_specs_for());
+        publish_arc_if_changed(&self.gamepads_tx, self.gamepad_plans());
         self.publish_flow();
+    }
+
+    /// One plan per mouse whose virtual gamepad is on, with the route its
+    /// rumble plays on while the mouse is online with a haptic motor and the
+    /// pad's rumble is on.
+    fn gamepad_plans(&self) -> Vec<GamepadPlan> {
+        self.config
+            .virtual_gamepads()
+            .map(|(key, pad)| GamepadPlan {
+                device_key: key.to_owned(),
+                rumble: pad
+                    .rumble
+                    .then(|| preferred_device(&self.devices, key).and_then(haptic_route))
+                    .flatten(),
+            })
+            .collect()
     }
 
     /// What each online, enabled keypad's LCD keys should show: the glyph of
@@ -1580,8 +1607,13 @@ impl Orchestrator {
             plan.dispatch.pointer =
                 self.pointer_selection(Some(&dev.config_key), app, pointer_target);
             plan.dispatch.invert_wheel = wheel_inverted(&self.config, dev);
+            plan.dispatch.gesture_haptics = gesture_haptic_route(&self.config, dev);
             plan.target.spec.divert_main_wheel =
                 main_wheel_divert(&self.config, dev, self.os_mouse_hook_available);
+            // A keyboard session diverts and hands back its keys while this
+            // one arms, and only the keyboard family gets one
+            // ([`Self::keyboard_specs_for`]).
+            plan.target.spec.release_leaks = !dev.kind.is_keyboard_family();
             let mut plan = plan.with_onboard(&self.config, layout);
             if let Some(keyboard) = keyboards
                 .iter()
@@ -1825,6 +1857,60 @@ impl Orchestrator {
         {
             debug!(?change, "showing a lock key");
         }
+    }
+
+    /// Show the action a press just ran, unless it came from a keyboard: a
+    /// keyboard's keys already say what they do, and an indicator on every
+    /// media key would only be noise. `device_key` is `None` for the OS input
+    /// hook, which captures only mice.
+    pub fn announce_action(
+        &self,
+        action: &openlogi_core::binding::Action,
+        device_key: Option<&str>,
+    ) {
+        let from_keyboard = device_key.is_some_and(|key| {
+            self.devices
+                .iter()
+                .any(|device| device.config_key == key && device.kind.is_keyboard_family())
+        });
+        if !from_keyboard
+            && self
+                .observable
+                .action_feedback()
+                .announce(action, &self.config.app_settings)
+        {
+            debug!(action = %action.label(), "showing the action that ran");
+        }
+    }
+
+    /// A gesture button with `gestures` began `hold`: show its gestures
+    /// once the user's delay has passed, unless the hint is off or the hold
+    /// ends first.
+    pub fn start_gesture_hint(
+        &self,
+        hold: crate::gesture_hint::GestureHoldId,
+        gestures: &std::collections::BTreeMap<
+            openlogi_core::binding::GestureDirection,
+            openlogi_core::binding::Action,
+        >,
+    ) {
+        if self
+            .observable
+            .gesture_hint()
+            .begin(hold, gestures, &self.config.app_settings)
+        {
+            debug!(?hold, "gesture hint pending");
+        }
+    }
+
+    /// `hold` ended: take its gesture hint off screen.
+    pub fn end_gesture_hint(&self, hold: crate::gesture_hint::GestureHoldId) {
+        self.observable.gesture_hint().end(hold);
+    }
+
+    /// Every press was canceled: end whatever gesture hint waits or shows.
+    pub fn cancel_gesture_hint(&self) {
+        self.observable.gesture_hint().cancel();
     }
 
     /// Post a low-battery notice for each online device whose battery has just
@@ -2208,27 +2294,20 @@ impl Orchestrator {
     pub fn action_ring_session(
         &self,
         triggering_device: Option<&str>,
+        ring_name: Option<&str>,
     ) -> Option<ActionRingSessionSpec> {
         let key = triggering_device.or_else(|| self.current_key())?;
-        let device = self
-            .devices
-            .iter()
-            .find(|device| device.config_key == key)?;
+        let device = preferred_device(&self.devices, key)?;
         let ring = self.config.action_ring(key);
         if !ring.enabled {
             return None;
         }
-        let layout = ring.effective_layout(&self.config.apps, self.current_app.as_deref());
-        if layout.slots.is_empty() {
+        let layout =
+            ring.effective_ring_layout(ring_name, &self.config.apps, self.current_app.as_deref())?;
+        if layout.items.is_empty() {
             return None;
         }
-        let haptic_route = (device.online
-            && ring.haptics
-            && device
-                .capabilities
-                .is_some_and(|capabilities| capabilities.haptic_feedback))
-        .then(|| device.route.clone())
-        .flatten();
+        let haptic_route = ring.haptics.then(|| haptic_route(device)).flatten();
         Some(ActionRingSessionSpec {
             device_key: key.to_owned(),
             haptic_route,
@@ -2328,6 +2407,7 @@ impl Orchestrator {
             return false;
         }
         let previous = std::mem::replace(&mut self.current_app, id);
+        self.apply_per_app_device_values(previous.as_deref());
         self.publish_hook_maps(self.hook_maps_for(self.current_device()));
         // Capture plans are app-scoped (per-app binding overlays); republish
         // them with the keyboard's effective bindings.
@@ -2344,6 +2424,72 @@ impl Orchestrator {
             })
         };
         overridden(previous.as_deref()) || overridden(self.current_app.as_deref())
+    }
+
+    /// Write the per-application device values — SmartShift wheel mode and
+    /// sensor DPI — to every online, managed mouse whose config asks for them
+    /// on this focus change. [`openlogi_core::config::Config::per_app_wheel_switch`]
+    /// and [`openlogi_core::config::Config::per_app_dpi_switch`] own the
+    /// enter / leave / leave-alone decision; this only writes the outcome.
+    /// Both values go out in one sequential volatile write on the device's
+    /// channel. The saved SmartShift threshold and torque ride along with a
+    /// new mode; a mouse with no saved SmartShift gets no mode write because
+    /// its threshold is unknown here.
+    fn apply_per_app_device_values(&self, previous: Option<&str>) {
+        let current = self.current_app.as_deref();
+        for dev in self
+            .devices
+            .iter()
+            .filter(|dev| dev.online && self.config.device_enabled(&dev.config_key))
+        {
+            let Some(route) = dev.route.clone() else {
+                continue;
+            };
+            let key = dev.config_key.as_str();
+            let route_key = stable_id(dev).route_key();
+            let mode = self
+                .config
+                .per_app_wheel_switch(key, &route_key, previous, current);
+            let dpi = self
+                .config
+                .per_app_dpi_switch(key, &route_key, previous, current);
+            let smartshift = mode.and_then(|mode| {
+                let saved = self
+                    .config
+                    .devices
+                    .get(key)
+                    .and_then(|d| d.effective_smartshift(&route_key));
+                if saved.is_none() {
+                    debug!(device = %key, "per-app wheel mode skipped: no saved SmartShift");
+                }
+                saved.map(|saved| {
+                    openlogi_hid::SmartShiftStatus::from(openlogi_core::config::SmartShift {
+                        mode,
+                        ..saved
+                    })
+                })
+            });
+            let settings = VolatileMouseSettings {
+                dpi,
+                smartshift,
+                ..VolatileMouseSettings::default()
+            };
+            if settings.is_empty() {
+                continue;
+            }
+            debug!(device = %key, ?mode, ?dpi, app = ?current, "per-app device values");
+            if let Some(dpi) = dpi
+                && let Ok(mut cycles) = self.shared.dpi_cycle.write()
+            {
+                cycles.reapplied(key, dpi);
+            }
+            crate::hardware::reapply_mouse_volatile_in_background(
+                &self.shared.device(&route),
+                settings,
+                &self.shared.report_rate_order,
+                &self.shared.capture_plans,
+            );
+        }
     }
 
     /// Publish a pointer-window change separately from keyboard focus. The
@@ -2423,6 +2569,7 @@ impl Orchestrator {
             self.config.app_settings.vertical_scroll_sensitivity,
         );
         openlogi_inject::set_desktop_switch(desktop_switch(&self.config.app_settings));
+        openlogi_inject::set_macro_library(self.config.macros.clone());
         self.observable
             .set_launch_at_login(self.config.app_settings.launch_at_login);
         let retained_overrides: HashSet<String> = self
@@ -2789,6 +2936,27 @@ fn binds_keys_in_some_profile(config: &Config, config_key: &str) -> bool {
                     .collect();
                 !keyboard_divert_set(&overrides).captures_nothing()
             })
+}
+
+/// One mouse's virtual gamepad, as the agent should keep it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadPlan {
+    /// The mouse the pad stands for, its config key.
+    pub device_key: String,
+    /// Where the pad's rumble plays, or `None` to drop it: the mouse is
+    /// offline, has no haptic motor, or its pad's rumble is off.
+    pub rumble: Option<DeviceRoute>,
+}
+
+/// Where a haptic waveform for `device` plays: its route while it is online
+/// and has a haptic motor (HID++ `0x19b0`).
+fn haptic_route(device: &AgentDevice) -> Option<DeviceRoute> {
+    (device.online
+        && device
+            .capabilities
+            .is_some_and(|capabilities| capabilities.haptic_feedback))
+    .then(|| device.route.clone())
+    .flatten()
 }
 
 fn publish_arc_if_changed<T: PartialEq>(publication: &watch::Sender<Arc<T>>, value: T) {

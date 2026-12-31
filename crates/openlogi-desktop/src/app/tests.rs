@@ -176,7 +176,7 @@ fn the_device_rename_dialog_offers_save_and_cancel(cx: &mut gpui::TestAppContext
 /// Open the main window on the detail screen of `inventory`'s first device,
 /// past the connecting frame and the accessibility gate, and return its root
 /// view. Callers hold `LOCALE_LOCK`.
-fn open_device_detail(
+pub(super) fn open_device_detail(
     cx: &mut gpui::TestAppContext,
     inventory: openlogi_core::device::DeviceInventory,
     config: openlogi_core::config::Config,
@@ -331,6 +331,95 @@ fn a_tab_opens_at_its_top_after_another_tab_scrolled(cx: &mut gpui::TestAppConte
         ring_top,
         "the Actions Ring opens at its top"
     );
+}
+
+/// A section name too long for the fixed-width rail takes a second line inside
+/// its row. The Spanish Actions Ring is one: cut to a single line, it reads
+/// "Anillo de acc…".
+#[gpui::test]
+fn a_long_section_name_wraps_inside_the_rail(cx: &mut gpui::TestAppContext) {
+    use crate::services::i18n::LOCALE_LOCK;
+    use crate::state::tests::direct_inventory;
+
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    let (_view, cx) = open_device_detail(
+        cx,
+        direct_inventory([0xa3, 0x93, 0xca, 0xe0]),
+        openlogi_core::config::Config::ephemeral(),
+    );
+    rust_i18n::set_locale("es");
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let short = cx.debug_bounds("detail-navigation-Buttons");
+    let long = cx.debug_bounds("detail-navigation-ActionsRing");
+    rust_i18n::set_locale("en");
+
+    let short = short.expect("the rail lists the Buttons tab");
+    let long = long.expect("the rail lists the Actions Ring tab");
+    assert!(
+        long.size.height > short.size.height,
+        "the long name takes a second line: {long:?} against {short:?}"
+    );
+    assert_eq!(
+        long.size.width, short.size.width,
+        "the row keeps the rail's width"
+    );
+}
+
+/// The wrapped name makes the rail taller. At 125% in the minimum window, the
+/// rail still fits: its last section is on screen and a click opens it.
+#[gpui::test]
+fn the_last_section_opens_below_a_wrapped_name_in_the_minimum_window(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Modifiers, px, size};
+    use openlogi_core::config::{Config, UiScale};
+
+    use super::DetailTab;
+    use crate::services::i18n::LOCALE_LOCK;
+    use crate::state::tests::direct_inventory;
+
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    let window_size = size(px(720.), px(680.));
+    let mut config = Config::ephemeral();
+    config.app_settings.ui_scale = UiScale::ExtraLarge;
+    let (view, cx) = open_device_detail(cx, direct_inventory([0xa3, 0x93, 0xca, 0xe0]), config);
+    rust_i18n::set_locale("es");
+    cx.simulate_resize(window_size);
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    let short = cx.debug_bounds("detail-navigation-Buttons");
+    let long = cx.debug_bounds("detail-navigation-ActionsRing");
+    let last = cx.debug_bounds("detail-navigation-Device");
+    let before = view.read_with(cx, |view, _| view.active_tab);
+    if let Some(last) = last {
+        cx.simulate_click(last.center(), Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    let after = view.read_with(cx, |view, _| view.active_tab);
+    rust_i18n::set_locale("en");
+
+    let short = short.expect("the rail lists the Buttons tab");
+    let long = long.expect("the rail lists the Actions Ring tab");
+    let last = last.expect("the rail lists the Device tab");
+    assert!(
+        long.size.height > short.size.height,
+        "the long name takes a second line: {long:?} against {short:?}"
+    );
+    assert_eq!(
+        long.size.width, short.size.width,
+        "the row keeps the rail's width"
+    );
+    assert!(
+        last.top() >= long.bottom() && last.bottom() <= window_size.height,
+        "the last section is on screen below the wrapped one: {last:?} after {long:?}"
+    );
+    assert_ne!(before, DetailTab::Device, "another section opens first");
+    assert_eq!(after, DetailTab::Device, "the click opens the last section");
 }
 
 /// #2506: a profile strip wider than the window scrolls inside its bar. With
@@ -1204,6 +1293,99 @@ fn home_transport_icon_paints_in_its_transport_color(cx: &mut gpui::TestAppConte
     }
 }
 
+/// At 125% scale in the main window's minimum size, every action in the Home
+/// header is inside the window and the last one still takes a click.
+#[gpui::test]
+fn home_header_actions_remain_reachable_at_125_percent(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Modifiers, VisualTestContext, px};
+    use gpui_kit::component::Root;
+    use openlogi_core::config::UiScale;
+
+    use super::AppView;
+    use crate::services::{assets::AssetResolver, i18n::LOCALE_LOCK};
+    use crate::state::tests::direct_inventory;
+    use crate::state::{AgentLink, AppState, Sources};
+    use crate::ui::theme;
+    use crate::windows::WindowRegistry;
+
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    cx.update(gpui_kit::init);
+    cx.update(theme::register_builtin_themes);
+    cx.update(|cx| {
+        let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let resolver = AssetResolver::new();
+        let mut config = openlogi_core::config::Config::ephemeral();
+        config.app_settings.ui_scale = UiScale::ExtraLarge;
+        let inventories = [direct_inventory([0xa3, 0x93, 0xca, 1])];
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Sources {
+                inventories: &inventories,
+                ..Sources::in_memory(config, &resolver, commands)
+            });
+            let _ = state.set_agent_link(AgentLink::Ready(status_with(
+                openlogi_ipc::SecureInput::Off,
+            )));
+            state
+        });
+        AppState::set_global(state, cx);
+    });
+    let handle = cx.open_window(crate::windows::main_window::MIN_SIZE, |window, cx| {
+        let view = cx.new(|cx| AppView::new(window, cx));
+        Root::new(view, window, cx)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, cx| {
+        theme::apply_scale(window, UiScale::ExtraLarge);
+        window.draw(cx).clear(cx);
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let viewport = visual.update(|window, _| window.viewport_size());
+
+    let actions = [
+        "home-flow",
+        "home-macros",
+        "home-settings",
+        "header-add-device",
+    ];
+    // Where the header's own content has to end: on Windows the caption
+    // buttons are drawn over its right-hand end.
+    let right_edge = if crate::windows::CAPTION_IN_HEADER {
+        viewport.width - crate::ui::caption::CONTROLS_W
+    } else {
+        viewport.width
+    };
+    for action in actions {
+        let bounds = visual
+            .debug_bounds(action)
+            .unwrap_or_else(|| panic!("`{action}` is drawn"));
+        assert!(
+            bounds.left() >= px(0.)
+                && bounds.right() <= right_edge
+                && bounds.top() >= px(0.)
+                && bounds.bottom() <= viewport.height,
+            "`{action}` at {bounds:?} does not fit before {right_edge:?} in the {viewport:?} window"
+        );
+    }
+    // No two actions share space: each starts where the one before ended.
+    for pair in actions.windows(2) {
+        let before = visual.debug_bounds(pair[0]).unwrap();
+        let after = visual.debug_bounds(pair[1]).unwrap();
+        assert!(
+            before.right() <= after.left(),
+            "`{}` overlaps `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    let last = visual.debug_bounds("header-add-device").unwrap();
+    visual.simulate_click(last.center(), Modifiers::none());
+    visual.run_until_parked();
+    let opened = visual.update(|_, cx| cx.default_global::<WindowRegistry>().add_device.is_some());
+    assert!(opened, "the last header action opens Add Device");
+}
+
 /// Every Home grid card takes one column's width, so a short last row lines
 /// up under the rows above instead of stretching its cards.
 #[gpui::test]
@@ -1681,6 +1863,7 @@ fn status_with(secure_input: openlogi_ipc::SecureInput) -> openlogi_ipc::AgentSt
         hid_open_failures: false,
         secure_input,
         virtual_keyboard: openlogi_ipc::VirtualKeyboardStatus::Unsupported,
+        virtual_gamepads: Vec::new(),
     }
 }
 

@@ -7,12 +7,12 @@
 //! on macOS, uinput/D-Bus on Linux, SendInput on Windows.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use openlogi_core::binding::{Action, BareModifiers, HeldKeys, KeyCombo, MouseButton};
+use openlogi_core::binding::{Action, BareModifiers, HeldKeys, KeyCombo, KeyMacro, MouseButton};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use openlogi_core::binding::{KeyboardUsage, Modifiers};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -22,7 +22,10 @@ use openlogi_core::scroll::ScrollDelta;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{VirtualKeyboard, is_virtual_keyboard_product, zoom_gesture_engaged};
+pub use macos::{VirtualKeyboard, is_virtual_keyboard_product};
+
+mod gamepad;
+pub use gamepad::{HeldGamepadButton, Rumble, RumbleSink, VirtualGamepad, press_gamepad_hold};
 
 #[cfg(any(target_os = "macos", test))]
 mod space_switch;
@@ -32,6 +35,9 @@ mod linux;
 
 #[cfg(target_os = "windows")]
 mod windows;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod key_macro;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
@@ -340,8 +346,8 @@ fn parse_shortcut(text: &str) -> KeyCombo {
         .unwrap_or_else(|error| unreachable!("hardcoded shortcut table entry {text:?}: {error}"))
 }
 
-/// Run a script off the caller's thread: a shell command, an AppleScript or a
-/// workflow can take seconds, and the caller is the input hook.
+/// Run a script off the caller's thread: a shell command, an AppleScript, a
+/// workflow or a macro can take seconds, and the caller is the input hook.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn dispatch_script(script: Script<'_>) {
     match script {
@@ -357,6 +363,8 @@ fn dispatch_script(script: Script<'_>) {
             let steps = steps.to_vec();
             std::thread::spawn(move || run_workflow(&steps));
         }
+        Script::Macro(key_macro) => key_macro::play(key_macro),
+        Script::SavedMacro(name) => key_macro::play_saved(name),
     }
 }
 
@@ -496,6 +504,20 @@ pub fn execute(action: &Action) {
     }
 }
 
+/// Tap `combo` for a user who is already holding its modifiers, leaving them
+/// held: only the key itself is pressed, carrying the modifiers as flags.
+/// Other platforms press the whole chord, as [`execute`] would.
+pub fn tap_under_held_modifiers(combo: &KeyCombo) {
+    cfg_select! {
+        target_os = "macos" => {
+            macos::tap_under_held_modifiers(combo);
+        }
+        _ => {
+            execute(&Action::CustomShortcut(combo.clone().into()));
+        }
+    }
+}
+
 /// How [`Action::PreviousDesktop`] and [`Action::NextDesktop`] reach the
 /// neighbouring desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,6 +528,45 @@ pub enum DesktopSwitch {
     /// Space shortcut for the Dock's own slide, or posts swipe frames when
     /// that shortcut is off. Elsewhere this switches like [`Self::Instant`].
     Animated,
+}
+
+/// Replace the saved macros that later [`Action::SavedMacro`] actions play.
+/// The library is empty until a host calls this; a macro already playing
+/// finishes as it started.
+pub fn set_macro_library(library: BTreeMap<String, KeyMacro>) {
+    cfg_select! {
+        any(target_os = "linux", target_os = "macos", target_os = "windows") => {
+            key_macro::set_library(library);
+        }
+        _ => {
+            let _ = library;
+        }
+    }
+}
+
+/// End the macro in progress, releasing the keys it holds, and play no macro
+/// from here on. A host calls this before it ends the process; it returns
+/// once the keys are released.
+pub fn stop_macros() {
+    cfg_select! {
+        any(target_os = "linux", target_os = "macos", target_os = "windows") => {
+            key_macro::stop();
+        }
+        _ => {}
+    }
+}
+
+/// Get the platform's key output ready, so the first key posted after this
+/// returns is not held up. Only Linux has anything to wait for: creating its
+/// virtual input device and letting the desktop pick it up.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn prepare_key_output() {
+    cfg_select! {
+        target_os = "linux" => {
+            linux::prepare_key_output();
+        }
+        _ => {}
+    }
 }
 
 /// Choose how later [`Action::PreviousDesktop`] and [`Action::NextDesktop`]
@@ -713,39 +774,68 @@ pub enum MouseEdge {
     Up(MouseButton),
 }
 
-/// Owners of each synthetic mouse button. Overlapping holds share one down
-/// edge, and the last owner posts the up edge.
-#[derive(Default)]
-struct MouseButtonOwners {
-    counts: HashMap<MouseButton, usize>,
+/// Owners of each synthetic button that holds keep down. Overlapping holds
+/// share one down edge, and the last owner posts the up edge.
+#[derive(Debug)]
+struct HoldOwners<K> {
+    counts: HashMap<K, usize>,
 }
+
+impl<K> Default for HoldOwners<K> {
+    fn default() -> Self {
+        Self {
+            counts: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> HoldOwners<K> {
+    /// Count one more owner of `key`; `true` when it is the first, whose
+    /// down edge must be posted.
+    fn press(&mut self, key: K) -> bool {
+        let count = self.counts.entry(key).or_insert(0);
+        *count += 1;
+        *count == 1
+    }
+
+    /// Count one owner of `key` fewer; `true` when it was the last, whose
+    /// up edge must be posted. A key nobody owns stays unowned.
+    fn release(&mut self, key: K) -> bool {
+        let Some(count) = self.counts.get_mut(&key) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether any owner keeps `key` down.
+    fn holds(&self, key: K) -> bool {
+        self.counts.contains_key(&key)
+    }
+}
+
+/// Owners of each synthetic mouse button.
+type MouseButtonOwners = HoldOwners<MouseButton>;
 
 impl MouseButtonOwners {
     /// Record `edge` and return it only when ownership crosses zero.
     fn transition(&mut self, edge: MouseEdge) -> Option<MouseEdge> {
-        match edge {
-            MouseEdge::Down(button) => {
-                let count = self.counts.entry(button).or_insert(0);
-                *count += 1;
-                (*count == 1).then_some(edge)
-            }
-            MouseEdge::Up(button) => {
-                let count = self.counts.get_mut(&button)?;
-                *count -= 1;
-                if *count == 0 {
-                    self.counts.remove(&button);
-                    Some(edge)
-                } else {
-                    None
-                }
-            }
-        }
+        let crossed = match edge {
+            MouseEdge::Down(button) => self.press(button),
+            MouseEdge::Up(button) => self.release(button),
+        };
+        crossed.then_some(edge)
     }
 
     /// The down/up pair of a one-shot click, or nothing when an owner keeps
     /// `button` down. The up edge of that pair would end the owner's drag.
     fn click(&self, button: MouseButton) -> Option<[MouseEdge; 2]> {
-        if self.counts.get(&button).is_some_and(|count| *count > 0) {
+        if self.holds(button) {
             None
         } else {
             Some([MouseEdge::Down(button), MouseEdge::Up(button)])
@@ -1009,6 +1099,22 @@ pub fn natural_scrolling() -> bool {
     cfg_select! {
         target_os = "macos" => {
             objc2::rc::autoreleasepool(|_| macos::natural_scrolling())
+        }
+        _ => {
+            false
+        }
+    }
+}
+
+/// Whether the keys held right now make a wheel turn zoom the screen: macOS
+/// Accessibility Zoom's scroll gesture is on and its modifiers are down. A
+/// caller that would do something else with the turn leaves it alone. Always
+/// `false` on Windows and Linux.
+#[must_use]
+pub fn zoom_gesture_engaged() -> bool {
+    cfg_select! {
+        target_os = "macos" => {
+            objc2::rc::autoreleasepool(|_| macos::zoom_gesture_engaged())
         }
         _ => {
             false

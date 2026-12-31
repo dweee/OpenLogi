@@ -53,7 +53,9 @@ impl KeyboardUsage {
         }
     }
 
-    fn label(self) -> String {
+    /// The key's canonical name, which [`KeyCombo`]'s parser reads back.
+    #[must_use]
+    pub fn label(self) -> String {
         let code = self.into_inner();
         match code {
             0x04..=0x1d => char::from(b'A' + code - 0x04).to_string(),
@@ -193,6 +195,15 @@ impl<'de> Deserialize<'de> for KeyCombo {
 }
 
 impl KeyCombo {
+    /// A single key with no modifiers.
+    #[must_use]
+    pub(super) const fn unmodified(key: KeyboardUsage) -> Self {
+        Self {
+            modifiers: Modifiers::empty(),
+            key,
+        }
+    }
+
     /// USB HID keyboard usage for the ordinary key.
     #[must_use]
     pub const fn key(&self) -> KeyboardUsage {

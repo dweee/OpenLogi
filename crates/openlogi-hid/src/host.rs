@@ -27,8 +27,9 @@ use openlogi_device::inventory::{Enumerator, InventoryError};
 use openlogi_device::pairing::PairingReceiver;
 use openlogi_device::write::{
     self as device, Dpi, DpiInfo, FeatureEntry, FirmwareEntity, HapticWaveform, LightingMethod,
-    LitraModel, PointerScaling, ReprogControlEntry, ScrollResolution, ScrollWheelMode,
-    SidetoneLevel,
+    LitraModel, OnboardProfileSector, OnboardProfileWriteError, OnboardProfileWriteOptions,
+    OnboardProfileWriteOutcome, PointerScaling, ReprogControlEntry, ReprogControlReporting,
+    ScrollResolution, ScrollWheelMode, SidetoneLevel,
 };
 use openlogi_device::{ButtonSpyError, ButtonSpyWatch, LightWatch};
 use openlogi_device::{DeviceIoGate, DeviceIoSignal, DeviceRoute};
@@ -163,6 +164,26 @@ pub async fn set_scroll_wheel_mode(
 /// Read the onboard memory of the device on `route`.
 pub async fn get_onboard(route: &DeviceRoute) -> Result<OnboardState, WriteError> {
     device::get_onboard(&*native_backend(), route).await
+}
+
+/// Read and decode one format-3 onboard profile `sector` on `route`.
+pub async fn read_onboard_profile(
+    route: &DeviceRoute,
+    sector: u16,
+) -> Result<OnboardProfileSector, OnboardProfileWriteError> {
+    device::read_onboard_profile(&*native_backend(), route, sector).await
+}
+
+/// Safely write, verify, and (if active) reload a format-3 onboard profile on
+/// `route`, rolling back automatically on any write or verification failure.
+pub async fn write_onboard_profile_verified(
+    route: &DeviceRoute,
+    sector: u16,
+    profile: &OnboardProfileSector,
+    options: OnboardProfileWriteOptions,
+) -> Result<OnboardProfileWriteOutcome, OnboardProfileWriteError> {
+    device::write_onboard_profile_verified(&*native_backend(), route, sector, profile, options)
+        .await
 }
 
 /// Read the HID++ `0x8110` slot mapping of the mouse `route` reaches and
@@ -303,6 +324,22 @@ pub async fn dump_reprog_controls(
     route: &DeviceRoute,
 ) -> Result<Vec<ReprogControlEntry>, WriteError> {
     device::dump_reprog_controls(&*native_backend(), route).await
+}
+
+/// Read every reprogrammable control of the device `route` reaches together
+/// with its current reporting state.
+pub async fn dump_reprog_reporting(
+    route: &DeviceRoute,
+) -> Result<Vec<ReprogControlReporting>, WriteError> {
+    device::dump_reprog_reporting(&*native_backend(), route).await
+}
+
+/// Land every reprogrammable control of the device `route` reaches on native
+/// reporting, returning the ones that were not already there as found.
+pub async fn release_reprog_controls(
+    route: &DeviceRoute,
+) -> Result<Vec<ReprogControlReporting>, WriteError> {
+    device::release_reprog_controls(&*native_backend(), route).await
 }
 
 /// Read the raw battery report of the device `route` reaches.

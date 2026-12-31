@@ -46,6 +46,7 @@ use tracing::{debug, info, warn};
 use openlogi_ipc::ClientKind;
 
 use self::transition::{Replacement, WatcherFleet};
+use crate::gamepad::Gamepads;
 use crate::shutdown::{self, ShutdownRequest, ShutdownRequests, ShutdownSignals};
 use crate::startup::{self, Core, InputServices};
 use crate::virtual_keyboard::VirtualKeyboard;
@@ -253,6 +254,10 @@ impl Wanted {
             demand,
         } = core;
         observable.set_virtual_keyboard(virtual_keyboard.status());
+        observable.set_mouse_capture(capture_mouse_events);
+        let mut gamepads = Gamepads::new(shared.clone());
+        gamepads.sync(&shared.gamepads.borrow());
+        observable.set_virtual_gamepads(gamepads.present());
         // Closing the channel turns post-arming declarations into no-ops in
         // the server's `declare_client` handler.
         drop(demand);
@@ -272,6 +277,7 @@ impl Wanted {
                 capture_mouse_events,
                 held_pointer: None,
                 virtual_keyboard,
+                gamepads,
             },
         }
     }
@@ -309,6 +315,9 @@ struct Running {
     /// `CGEvent`s. The exit path releases it only after the action workers
     /// that press keys stopped.
     virtual_keyboard: VirtualKeyboard,
+    /// The mice's virtual gamepads, present while the config switches them
+    /// on.
+    gamepads: Gamepads,
 }
 
 impl Armed {
@@ -328,6 +337,7 @@ impl Armed {
         running.shared.flow.arm();
         let (mut watchers, inventory_refresh) = startup::spawn_state_watchers(&running.shared);
         let mut ring = running.inputs.ring.subscribe();
+        let mut gamepad_plans = running.shared.gamepads.clone();
 
         info!("openlogi-agent started");
         loop {
@@ -350,35 +360,20 @@ impl Armed {
                 Some(event) = watchers.next() => {
                     running.apply_watcher(event, &inventory_refresh).await;
                 }
-                Some(request) = running.inputs.triggers.recv() => match request {
-                    ActionRequest::ShowActionsRing { device_key } => {
-                        running.begin_action_ring(device_key.as_deref()).await;
-                    }
-                    ActionRequest::ActionsRingTriggerReleased => running.release_action_ring(),
-                    ActionRequest::TurnKeypadPage { device_key, turn } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .turn_keypad_page(device_key.as_deref(), turn);
-                    }
-                    ActionRequest::SwitchHost { device_key, slot } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .switch_host_for_action(device_key.as_deref(), slot);
-                    }
-                    ActionRequest::SettingsWritten { route } => {
-                        running
-                            .orchestrator
-                            .lock()
-                            .await
-                            .announce_settings_changed(&route);
-                    }
-                },
+                Some(request) = running.inputs.triggers.recv() => running.handle_action_request(request).await,
                 Ok(()) = ring.changed() => {
                     running.apply_held_pointer().await;
+                }
+                Ok(()) = gamepad_plans.changed() => {
+                    let plans = gamepad_plans.borrow_and_update().clone();
+                    running.gamepads.sync(&plans);
+                    running.observable.set_virtual_gamepads(running.gamepads.present());
+                }
+                () = running.gamepads.lost() => {
+                    info!("a virtual gamepad is missing — creating it again");
+                    let plans = gamepad_plans.borrow().clone();
+                    running.gamepads.sync(&plans);
+                    running.observable.set_virtual_gamepads(running.gamepads.present());
                 }
                 () = running.virtual_keyboard.lost() => {
                     info!("virtual HID keyboard is gone — reporting it unavailable");
@@ -395,6 +390,55 @@ impl Armed {
 }
 
 impl Running {
+    async fn handle_action_request(&mut self, request: ActionRequest) {
+        match request {
+            ActionRequest::ShowActionsRing { device_key, ring } => {
+                self.begin_action_ring(device_key.as_deref(), ring.as_deref())
+                    .await;
+            }
+            ActionRequest::ActionsRingTriggerReleased => self.release_action_ring(),
+            ActionRequest::TurnKeypadPage { device_key, turn } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .turn_keypad_page(device_key.as_deref(), turn);
+            }
+            ActionRequest::SwitchHost { device_key, slot } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .switch_host_for_action(device_key.as_deref(), slot);
+            }
+            ActionRequest::GestureTap { route } => {
+                self.ring_haptics.play_gesture_tap(route, &self.inputs.ring);
+            }
+            ActionRequest::SettingsWritten { route } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .announce_settings_changed(&route);
+            }
+            ActionRequest::ActionPerformed { action, device_key } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .announce_action(&action, device_key.as_deref());
+            }
+            ActionRequest::GestureHoldStarted { hold, gestures } => {
+                self.orchestrator
+                    .lock()
+                    .await
+                    .start_gesture_hint(hold, &gestures);
+            }
+            ActionRequest::GestureHoldEnded { hold } => {
+                self.orchestrator.lock().await.end_gesture_hint(hold);
+            }
+            ActionRequest::GestureHoldsCanceled => {
+                self.orchestrator.lock().await.cancel_gesture_hint();
+            }
+        }
+    }
+
     /// Retire a terminal hook worker and publish that input capture is no
     /// longer installed. The native callbacks have already been cleared, so
     /// the interval before this check remains pass-through rather than
@@ -608,7 +652,7 @@ impl Running {
         }
     }
 
-    async fn begin_action_ring(&self, device_key: Option<&str>) {
+    async fn begin_action_ring(&self, device_key: Option<&str>, ring: Option<&str>) {
         // A second trigger press while the ring is showing closes it.
         if let Some(dismissed) = self.inputs.ring.dismiss_active() {
             self.ring_haptics.end_session(dismissed);
@@ -618,10 +662,17 @@ impl Running {
             .orchestrator
             .lock()
             .await
-            .action_ring_session(device_key)
+            .action_ring_session(device_key, ring)
         {
             let haptic_route = session.haptic_route.clone();
+            let session_device = session.device_key.clone();
             let invocation = self.inputs.ring.begin(session);
+            debug!(
+                session_id = invocation.session_id,
+                device = %session_device,
+                haptics = haptic_route.is_some(),
+                "Actions Ring session opened"
+            );
             // Re-arm the firmware haptic engine before the first buzz: power
             // transitions can clear it, after which plays are accepted
             // without feedback. This still precedes every hover, because the
@@ -839,7 +890,9 @@ impl Running {
     }
 
     /// Release the hook, the input workers and the virtual keyboard, then
-    /// end the process.
+    /// end the process. The virtual gamepads need no release: the OS removes
+    /// a process's uinput and `IOHIDUserDevice` devices when it exits, and a
+    /// removed device holds no button down.
     fn release_and_exit(
         &mut self,
         reason: &str,

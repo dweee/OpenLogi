@@ -4,6 +4,7 @@
 //! and converts callback-thread mouse/key input into the shared action runtime.
 
 mod diverted;
+pub(crate) mod wheel;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 use openlogi_core::binding::{
     Action, Binding, ButtonId, GestureDirection, SwipeAccumulator, default_binding,
 };
-use openlogi_core::config::KeyTrigger;
+use openlogi_core::config::{KeyModifiers, KeyTrigger, WheelZoomParams};
+use openlogi_core::scroll::ScrollDelta;
 use openlogi_hid::DeviceRoute;
 use openlogi_hook::{
     EventDevice, EventDisposition, Hook, HookEvent, KeyEvent, MouseEvent, source_is_remappable,
@@ -25,11 +27,12 @@ use tracing::{debug, info, warn};
 use super::button::PressControl;
 use super::scroll::ScrollInputHandle;
 use super::{
-    ActionDispatchTarget, ActionDispatcher, PointerPress, PointerSelection, PressToken,
-    log_bound_action,
+    ActionDispatchTarget, ActionDispatcher, GestureHintLease, PointerPress, PointerSelection,
+    PressToken, log_bound_action,
 };
 use crate::event_monitor::SharedEventMonitor;
 use crate::flow::FlowInput;
+use crate::wheel_zoom::{self, StepPace, WheelKeys, ZoomStep};
 pub(crate) use diverted::DivertedButtons;
 
 /// The button maps and HID++ capture observations the OS-hook callback reads,
@@ -61,6 +64,9 @@ pub struct HookMaps {
     /// Devices with a G-Shift button held, set by HID++ capture. Survives map
     /// rebuilds like `diverted_buttons`.
     pub(crate) shift_held: BTreeSet<String>,
+    /// The selected device's wheel zoom (see [`crate::wheel_zoom`]), `None`
+    /// while it is off.
+    pub(crate) wheel_zoom: Option<WheelZoomParams>,
 }
 
 impl HookMaps {
@@ -163,17 +169,21 @@ struct GestureHold {
     started_at: Instant,
     press: PressToken,
     swipe: SwipeAccumulator,
+    /// The hold's gesture hint, ended when the first swipe commits or the
+    /// hold is dropped.
+    hint: Option<GestureHintLease>,
 }
 
 impl GestureHold {
     /// Hold the press the accepted lifecycle `Down` returned.
-    fn new(press: PressToken, now: Instant) -> Self {
+    fn new(press: PressToken, now: Instant, hint: Option<GestureHintLease>) -> Self {
         let mut swipe = SwipeAccumulator::default();
         swipe.begin();
         Self {
             started_at: now,
             press,
             swipe,
+            hint,
         }
     }
 
@@ -391,9 +401,10 @@ impl ButtonPresses {
                     PressPhase::HeldAsGesture { hold } => Some((button, hold)),
                     _ => None,
                 })?;
-        hold.swipe
-            .accumulate(dx, dy)
-            .map(|dir| (hold.press.clone(), button, dir))
+        let dir = hold.swipe.accumulate(dx, dy)?;
+        // A swipe that runs ends the hint: what it ran is what shows next.
+        hold.hint = None;
+        Some((hold.press.clone(), button, dir))
     }
 }
 
@@ -409,6 +420,12 @@ thread_local! {
     /// matching key-up ends the lifecycle. A button's repeated press is the
     /// opposite, a lost release, which is why keys stay out of `PRESSES`.
     static HELD_KEYS: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
+    /// The pace of the zoom steps native wheel notches make.
+    static ZOOM_PACE: RefCell<StepPace> = RefCell::new(StepPace::default());
+    /// The part of a main-wheel notch turned so far, for a wheel direction
+    /// bound to an action.
+    static WHEEL_NOTCHES: RefCell<wheel::WheelNotches> =
+        RefCell::new(wheel::WheelNotches::default());
 }
 
 /// Whether a button event's physical source may be remapped/suppressed.
@@ -429,6 +446,63 @@ fn button_source_may_remap(device: Option<&EventDevice>) -> bool {
     }
 }
 
+/// What the OS hook does with a native wheel tick from a mouse it may
+/// intercept.
+#[derive(Debug, PartialEq)]
+enum WheelTick {
+    /// Zoom one step instead of scrolling.
+    Zoom(ZoomStep),
+    /// Hand the tick to the smooth-scroll worker.
+    Smooth,
+    /// Let the native tick through.
+    Native,
+}
+
+/// What a native tick of `delta` does under `keys`, with the selected
+/// device's `zoom`. A native tick is one notch, and its sign already includes
+/// the device's inversion and natural scrolling.
+///
+/// Apps zoom or step per notch under Command, Control or Option, so smoothing
+/// would split a notch into a stream they count as several; the tick stays
+/// native unless Accessibility Zoom claims the keys and posts the smoothed
+/// stream as its zoom. Shift alone keeps smoothing: it only turns the scroll
+/// sideways.
+fn wheel_tick(zoom: Option<WheelZoomParams>, keys: WheelKeys, delta: ScrollDelta) -> WheelTick {
+    let y = delta.y();
+    if y != 0.0
+        && let Some(zoom) = wheel_zoom::engaged(zoom, keys)
+    {
+        return WheelTick::Zoom(ZoomStep::of_notch(zoom, y > 0.0));
+    }
+    let KeyModifiers {
+        control,
+        option,
+        command,
+        ..
+    } = keys.held;
+    if (control || option || command) && !keys.accessibility_zoom {
+        WheelTick::Native
+    } else {
+        WheelTick::Smooth
+    }
+}
+
+/// Queue `step` for the action worker if `pace` admits it at `now`, the
+/// notch's arrival: paced by the worker instead, notches that came apart
+/// while it was busy would merge into one step. A dropped step still
+/// swallows its notch.
+fn queue_zoom_step(
+    tx: &mpsc::SyncSender<QueuedAction>,
+    pace: &mut StepPace,
+    step: ZoomStep,
+    now: Instant,
+) -> EventDisposition {
+    if !pace.admit(now) {
+        return EventDisposition::Suppress;
+    }
+    queued_event_disposition(try_queue_action(tx, QueuedAction::Zoom(step)))
+}
+
 /// Whether a wheel event may be replaced by host-side smooth output.
 ///
 /// Native trackpad/pixel gestures always stay untouched. macOS additionally
@@ -439,33 +513,42 @@ fn scroll_source_may_intercept(from_trackpad: bool, device: Option<&EventDevice>
     !from_trackpad && button_source_may_remap(device)
 }
 
-/// Off-thread worker for bound actions so the tap callback never injects input
-/// or writes a log line. The control is carried only for that log line.
-type QueuedAction = (Action, ActionDispatchTarget, PressControl);
+/// Work for the off-thread worker, so the tap callback never injects input
+/// or writes a log line.
+#[derive(Debug, PartialEq)]
+enum QueuedAction {
+    /// A bound action. The control picks the log line and keeps a key's
+    /// action off the action indicator.
+    Bound(Action, ActionDispatchTarget, PressControl),
+    /// One wheel-zoom step.
+    Zoom(ZoomStep),
+}
 
 fn spawn_action_worker(dispatcher: ActionDispatcher) -> mpsc::SyncSender<QueuedAction> {
     let (tx, rx) = mpsc::sync_channel::<QueuedAction>(64);
     let _ = thread::Builder::new()
         .name("openlogi-action".into())
         .spawn(move || {
-            while let Ok((action, target, control)) = rx.recv() {
-                log_bound_action(&control, &action);
-                dispatcher.executor.dispatch_to(&action, None, target);
+            while let Ok(queued) = rx.recv() {
+                match queued {
+                    QueuedAction::Bound(action, target, control) => {
+                        log_bound_action(&control, &action);
+                        let _ = dispatcher
+                            .executor
+                            .dispatch_for(&control, &action, None, target);
+                    }
+                    QueuedAction::Zoom(step) => step.tap(),
+                }
             }
         });
     tx
 }
 
-/// Queue a bound action without blocking the tap callback. Returns `false` if
-/// the queue is full (caller should fail open and pass the physical event).
-fn try_queue_action(
-    tx: &mpsc::SyncSender<QueuedAction>,
-    action: Action,
-    target: ActionDispatchTarget,
-    control: PressControl,
-) -> bool {
-    if tx.try_send((action, target, control)).is_err() {
-        warn!("action queue full — dropping bound action to keep the input hook live");
+/// Queue work without blocking the tap callback. Returns `false` if the queue
+/// is full (caller should fail open and pass the physical event).
+fn try_queue_action(tx: &mpsc::SyncSender<QueuedAction>, queued: QueuedAction) -> bool {
+    if tx.try_send(queued).is_err() {
+        warn!("action queue full — dropping queued work to keep the input hook live");
         false
     } else {
         true
@@ -527,9 +610,12 @@ fn handle_button(
         None => start_press(
             id,
             device,
-            binding,
-            is_gesture,
-            ActionDispatchTarget::for_pointer(pointer, capture_safari_pid),
+            PressOffer {
+                binding,
+                is_gesture,
+                target: ActionDispatchTarget::for_pointer(pointer, capture_safari_pid),
+            },
+            hooks,
             dispatcher,
         ),
     };
@@ -548,16 +634,38 @@ fn handle_button(
     disposition
 }
 
+/// What the hook knows of a press when it offers it to the runtime.
+struct PressOffer {
+    binding: Option<Binding>,
+    is_gesture: bool,
+    target: ActionDispatchTarget,
+}
+
+/// Ask for the gesture hint of `id`'s gestures, if the maps can be read
+/// without blocking the hook.
+fn gesture_hint(
+    id: ButtonId,
+    hooks: &SharedHookMaps,
+    dispatcher: &ActionDispatcher,
+) -> Option<GestureHintLease> {
+    let maps = hooks.try_read().ok()?;
+    dispatcher.start_gesture_hold(maps.gestures.get(&id)?)
+}
+
 /// Offer a press the hook may remap to the runtime, returning the phase it
 /// enters.
 fn start_press(
     id: ButtonId,
     device: Option<&EventDevice>,
-    binding: Option<Binding>,
-    is_gesture: bool,
-    target: ActionDispatchTarget,
+    press: PressOffer,
+    hooks: &SharedHookMaps,
     dispatcher: &ActionDispatcher,
 ) -> PressPhase {
+    let PressOffer {
+        binding,
+        is_gesture,
+        target,
+    } = press;
     if is_gesture {
         // A refused admission — a second gesture button, or the same button
         // from another device, pressed mid-hold — falls through to the
@@ -573,7 +681,7 @@ fn start_press(
                 return dispatcher
                     .try_hook_button_down(device, id, None, target)
                     .map_or(PressPhase::Passthrough, |press| PressPhase::HeldAsGesture {
-                        hold: GestureHold::new(press, now),
+                        hold: GestureHold::new(press, now, gesture_hint(id, hooks, dispatcher)),
                     });
             }
         }
@@ -612,7 +720,7 @@ fn end_press(
                     .ok()
                     .map(|m| resolve_gesture_click(&m.gestures, id));
                 if let Some(action) = action {
-                    dispatcher.try_dispatch_while_pressed(&press, &action);
+                    dispatcher.try_dispatch_while_pressed(&press, &action, None);
                 }
             }
             dispatcher.try_hook_button_up(device, id);
@@ -660,10 +768,68 @@ fn handle_moved(
         });
         if let Some(action) = action {
             debug!(button = %button, ?dir, "gesture swipe committed");
-            dispatcher.try_dispatch_while_pressed(&press, &action);
+            dispatcher.try_dispatch_while_pressed(&press, &action, None);
         }
     }
     EventDisposition::PassThrough
+}
+
+/// Fire the action a main-wheel turn is bound to, once per notch, without
+/// blocking the hook callback.
+///
+/// `None` when the wheel scrolls natively in that direction, or when the
+/// action queue is full and nothing could be queued, so the caller goes on
+/// to the ordinary scroll path. So does a turn that is `zooming` the screen,
+/// which is asked only of a bound direction. A bound direction swallows every
+/// event of the turn, including the ones that only add up towards the next
+/// notch: letting those through would scroll the page between actions.
+fn handle_wheel_turn(
+    delta: ScrollDelta,
+    hooks: &SharedHookMaps,
+    action_tx: &mpsc::SyncSender<QueuedAction>,
+    capture_safari_pid: impl FnOnce() -> Option<i32>,
+    zooming: impl FnOnce() -> bool,
+    now: Instant,
+) -> Option<EventDisposition> {
+    let (button, ticks) = wheel::vertical_turn(delta)?;
+    // `try_read` only, as for a button press: fail open to a native scroll.
+    let bound = hooks
+        .try_read()
+        .ok()
+        .and_then(|maps| {
+            let (binding, _) = maps.press_binding(button);
+            let action = wheel::turn_action(binding.as_ref(), button)?.clone();
+            Some((action, maps.pointer_press(button)))
+        })
+        // The hook cannot say which mouse turned, as for a key.
+        .filter(|(action, _)| !action.needs_firing_device())
+        .filter(|_| !zooming());
+    let Some((action, pointer)) = bound else {
+        // A turn that scrolls natively ends any notch the other direction
+        // had begun: a reversal must not leave distance behind to complete
+        // a notch when the wheel comes back.
+        WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
+        return None;
+    };
+    let notches = WHEEL_NOTCHES.with_borrow_mut(|notches| notches.advance(button, ticks, now));
+    if notches == 0 {
+        // Part of a notch: swallowed, to count towards the next action.
+        return Some(EventDisposition::Suppress);
+    }
+    let target = ActionDispatchTarget::for_pointer(pointer, capture_safari_pid);
+    let queued = (0..notches)
+        .take_while(|_| {
+            try_queue_action(
+                action_tx,
+                QueuedAction::Bound(action.clone(), target, PressControl::Button(button)),
+            )
+        })
+        .count();
+    // With the queue full and nothing queued, the turn did nothing: let it
+    // through as a scroll rather than lose the physical input. Once one
+    // action is queued the turn has had its effect, and a burst's remaining
+    // notches are dropped.
+    (queued > 0).then_some(EventDisposition::Suppress)
 }
 
 /// Remap one function-key edge without blocking the hook callback.
@@ -716,7 +882,10 @@ fn handle_key(
         }
         queued
     } else {
-        try_queue_action(action_tx, action, action_target, PressControl::Key(keycode))
+        try_queue_action(
+            action_tx,
+            QueuedAction::Bound(action, action_target, PressControl::Key(keycode)),
+        )
     };
     queued_event_disposition(queued)
 }
@@ -741,6 +910,7 @@ pub fn start(
 
     // Actions never run on the tap callback thread (HID CGEventTap freeze hazard).
     let action_tx = spawn_action_worker(dispatcher.clone());
+    let wheel_tx = action_tx.clone();
 
     // The per-hold pointer accumulator lives in the thread-local `PRESSES`;
     // the callback must never block — see the freeze-hazard note in `macos.rs`.
@@ -769,6 +939,7 @@ pub fn start(
                 MouseEvent::CaptureInterrupted => {
                     PRESSES.with_borrow_mut(ButtonPresses::interrupt);
                     HELD_KEYS.with_borrow_mut(HashSet::clear);
+                    WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
                     dispatcher.cancel_hook_thread_buttons();
                     scroll.cancel_hooks();
                     EventDisposition::PassThrough
@@ -784,10 +955,34 @@ pub fn start(
                     // ticks. A native horizontal tick therefore comes from
                     // another source, such as a touchpad pan or RDP input
                     // (#2242, #1708), which the hook cannot attribute.
-                    if scroll_source_may_intercept(from_trackpad, device.as_ref()) {
-                        return queued_event_disposition(scroll.try_hook_scroll(delta));
+                    if !scroll_source_may_intercept(from_trackpad, device.as_ref()) {
+                        return EventDisposition::PassThrough;
                     }
-                    EventDisposition::PassThrough
+                    if let Some(disposition) = handle_wheel_turn(
+                        delta,
+                        &hooks,
+                        &wheel_tx,
+                        openlogi_hook::frontmost_safari_pid,
+                        openlogi_inject::zoom_gesture_engaged,
+                        Instant::now(),
+                    ) {
+                        return disposition;
+                    }
+                    let zoom = hooks.try_read().ok().and_then(|maps| maps.wheel_zoom);
+                    match wheel_tick(zoom, WheelKeys::now(), delta) {
+                        WheelTick::Zoom(step) => {
+                            // A smoothed scroll from before the modifier went
+                            // down would keep scrolling under the zoom.
+                            scroll.cancel_hook_source();
+                            ZOOM_PACE.with_borrow_mut(|pace| {
+                                queue_zoom_step(&action_tx, pace, step, Instant::now())
+                            })
+                        }
+                        WheelTick::Smooth => {
+                            queued_event_disposition(scroll.try_hook_scroll(delta))
+                        }
+                        WheelTick::Native => EventDisposition::PassThrough,
+                    }
                 }
             }
         }

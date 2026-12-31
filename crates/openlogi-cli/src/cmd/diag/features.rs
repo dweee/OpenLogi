@@ -11,19 +11,39 @@ use clap::Args;
 use openlogi_core::device::DeviceInventory;
 use openlogi_hid::{DeviceRoute, FeatureType, FirmwareEntity};
 
-#[derive(Debug, Args)]
-pub struct FeaturesArgs {}
+use crate::cmd::firmware::version_label;
 
-pub async fn run(_args: FeaturesArgs) -> Result<()> {
+use super::{
+    Candidate, CandidateRoute, MissingReceiverRoute, online_candidates_from, select_named_candidate,
+};
+
+#[derive(Debug, Args)]
+pub struct FeaturesArgs {
+    /// Dump only the online device whose name contains this string
+    /// (case-insensitive) instead of every online device.
+    #[arg(long, value_name = "NAME")]
+    pub device: Option<String>,
+}
+
+pub async fn run(args: FeaturesArgs) -> Result<()> {
     let inventories = openlogi_hid::enumerate().await?;
-    let sections = sections(&inventories);
+    let sections = select_sections(&inventories, args.device.as_deref())?;
     for section in &sections {
-        let route = &section.route;
-        println!("device: {} ({route})", section.name);
-        match section.read {
-            Read::Tables => dump_tables(route).await,
-            Read::Hidpp10 => {
+        match &section.target {
+            SectionTarget::Tables(route) => {
+                println!("device: {} ({route})", section.name);
+                dump_tables(route).await;
+            }
+            SectionTarget::Hidpp10(route) => {
+                println!("device: {} ({route})", section.name);
                 println!("  HID++ 1.0 device: no HID++ 2.0 feature table or firmware entities");
+            }
+            SectionTarget::MissingReceiverId(missing) => {
+                println!("device: {} ({missing})", section.name);
+                println!(
+                    "  route unavailable: receiver unique ID could not be read. {}",
+                    MissingReceiverRoute::recovery_hint()
+                );
             }
         }
         println!();
@@ -36,52 +56,65 @@ pub async fn run(_args: FeaturesArgs) -> Result<()> {
 
 /// One online paired device, and what `diag features` reads from it.
 #[derive(Debug, PartialEq, Eq)]
-struct Section {
+pub(in crate::cmd) struct Section {
     /// The receiver's codename for the device, or `Slot <n>` without one.
-    name: String,
-    route: DeviceRoute,
-    read: Read,
+    pub(in crate::cmd) name: String,
+    pub(in crate::cmd) target: SectionTarget,
 }
 
-/// What `diag features` reads from one device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Read {
-    /// The HID++ 2.0 feature table and the `0x0003` firmware entities.
-    Tables,
+/// What `diag features` (and `firmware check`) can read from one online device.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::cmd) enum SectionTarget {
+    /// Read the HID++ 2.0 feature table and `0x0003` firmware entities at this
+    /// resolved route.
+    Tables(DeviceRoute),
     /// Neither: the inventory probe found the device answers as HID++ 1.0
     /// ([`PairedDevice::hidpp10`]), which has no feature table. A dump would
     /// fail with "did not respond to HID++" although the device answered
     /// (#1554).
     ///
     /// [`PairedDevice::hidpp10`]: openlogi_core::device::PairedDevice::hidpp10
-    Hidpp10,
+    Hidpp10(CandidateRoute),
+    /// Online on a receiver slot whose receiver unique ID could not be read, so
+    /// no safe HID++ route exists.
+    MissingReceiverId(MissingReceiverRoute),
+}
+
+impl Section {
+    fn from_candidate(candidate: Candidate) -> Self {
+        let target = match (candidate.hidpp10, candidate.route) {
+            (true, route) => SectionTarget::Hidpp10(route),
+            (false, CandidateRoute::Resolved(route)) => SectionTarget::Tables(route),
+            (false, CandidateRoute::MissingReceiverId(missing)) => {
+                SectionTarget::MissingReceiverId(missing)
+            }
+        };
+        Self {
+            name: candidate.name,
+            target,
+        }
+    }
 }
 
 /// Every online paired device in `inventories`, in enumeration order.
-fn sections(inventories: &[DeviceInventory]) -> Vec<Section> {
-    inventories
-        .iter()
-        .flat_map(|inv| {
-            inv.paired
-                .iter()
-                .filter(|paired| paired.online)
-                .map(move |paired| Section {
-                    name: paired
-                        .codename
-                        .clone()
-                        .unwrap_or_else(|| format!("Slot {}", paired.slot)),
-                    route: DeviceRoute::for_slot(inv, paired.slot).unwrap_or(DeviceRoute::Direct {
-                        vendor_id: inv.receiver.vendor_id,
-                        product_id: inv.receiver.product_id,
-                    }),
-                    read: if paired.hidpp10 {
-                        Read::Hidpp10
-                    } else {
-                        Read::Tables
-                    },
-                })
-        })
+pub(in crate::cmd) fn sections(inventories: &[DeviceInventory]) -> Vec<Section> {
+    online_candidates_from(inventories)
+        .into_iter()
+        .map(Section::from_candidate)
         .collect()
+}
+
+/// Narrow `inventories` to the one device matching `device`, or return every
+/// online device in enumeration order when `device` is `None`.
+fn select_sections(inventories: &[DeviceInventory], device: Option<&str>) -> Result<Vec<Section>> {
+    match device {
+        None => Ok(sections(inventories)),
+        Some(query) => {
+            let candidates = online_candidates_from(inventories);
+            let (chosen, _) = select_named_candidate(&candidates, query)?;
+            Ok(vec![Section::from_candidate(chosen.clone())])
+        }
+    }
 }
 
 /// Print the feature table and the firmware entities of the device `route`
@@ -166,11 +199,7 @@ impl fmt::Display for FirmwareEntityDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             FirmwareEntity::Readable { index, info } => {
-                write!(
-                    f,
-                    "fw {index}: {:?} {}{:02}.{:02}_B{:04}",
-                    info.kind, info.prefix, info.number, info.revision, info.build
-                )?;
+                write!(f, "fw {index}: {:?} {}", info.kind, version_label(info))?;
                 if let Some(pid) = info.transport_pid {
                     write!(f, " pid={pid:04x}")?;
                 }
@@ -206,11 +235,14 @@ impl fmt::Display for FirmwareEntityDisplay<'_> {
 mod tests {
     use openlogi_core::device::{DeviceInventory, DeviceKind, PairedDevice, ReceiverInfo};
     use openlogi_hid::{
-        DeviceEntityType, DeviceRoute, FeatureType, FirmwareEntity, FirmwareEntityInfo,
-        HidppOperation, WriteError,
+        DIRECT_DEVICE_INDEX, DeviceEntityType, DeviceRoute, FeatureType, FirmwareEntity,
+        FirmwareEntityInfo, HidppOperation, WriteError,
     };
 
-    use super::{FeatureFlagsDisplay, FirmwareEntityDisplay, Read, Section, sections};
+    use super::{
+        CandidateRoute, FeatureFlagsDisplay, FirmwareEntityDisplay, MissingReceiverRoute, Section,
+        SectionTarget, sections, select_sections,
+    };
 
     fn entry() -> FirmwareEntity {
         FirmwareEntity::Readable {
@@ -232,6 +264,29 @@ mod tests {
         match entry {
             FirmwareEntity::Readable { info, .. } => info,
             FirmwareEntity::Unreadable { .. } => panic!("entry() builds a readable entity"),
+        }
+    }
+
+    #[test]
+    fn padded_firmware_labels_keep_feature_reports_plain_text() {
+        let mut entity = entry();
+        let fw = info(&mut entity);
+        fw.kind = DeviceEntityType::Softdevice;
+        fw.number = 0;
+        fw.build = 159;
+        fw.active = false;
+        fw.transport_pid = None;
+        fw.transport_specific_info = [0; 7];
+        for (prefix, expected) in [
+            ("\0\0\0", "00.00_B0159"),
+            ("BL\0", "BL00.00_B0159"),
+            ("A\nB", r"A\nB00.00_B0159"),
+        ] {
+            info(&mut entity).prefix = prefix.to_owned();
+            assert_eq!(
+                FirmwareEntityDisplay(&entity).to_string(),
+                format!("fw 1: Softdevice {expected}")
+            );
         }
     }
 
@@ -426,20 +481,208 @@ mod tests {
             [
                 Section {
                     name: "M510".into(),
-                    route: slot(1),
-                    read: Read::Hidpp10,
+                    target: SectionTarget::Hidpp10(CandidateRoute::Resolved(slot(1))),
                 },
                 Section {
                     name: "K360".into(),
-                    route: slot(2),
-                    read: Read::Tables,
+                    target: SectionTarget::Tables(slot(2)),
                 },
                 Section {
                     name: "Slot 3".into(),
-                    route: slot(3),
-                    read: Read::Hidpp10,
+                    target: SectionTarget::Hidpp10(CandidateRoute::Resolved(slot(3))),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn device_filter_narrows_sections_before_dumping_and_preserves_hidpp10() {
+        let inventories = [
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "Unifying Receiver".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xc52b,
+                    unique_id: Some("receiver-uid".into()),
+                },
+                paired: vec![
+                    PairedDevice {
+                        codename: Some("M510".into()),
+                        hidpp10: true,
+                        ..online(1)
+                    },
+                    PairedDevice {
+                        codename: Some("K360".into()),
+                        kind: DeviceKind::Keyboard,
+                        ..online(2)
+                    },
+                ],
+            },
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "Lightspeed Receiver".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xc53f,
+                    unique_id: Some("ls-uid".into()),
+                },
+                paired: vec![PairedDevice {
+                    codename: Some("G604".into()),
+                    ..online(1)
+                }],
+            },
+        ];
+
+        assert_eq!(
+            select_sections(&[], None).expect("unfiltered empty inventory succeeds"),
+            []
+        );
+        let empty_err = select_sections(&[], Some("G604"))
+            .expect_err("filtered features on empty inventory must error")
+            .to_string();
+        assert!(
+            empty_err.contains("no online HID++ device found"),
+            "{empty_err}"
+        );
+
+        assert_eq!(
+            select_sections(&inventories, None).expect("unfiltered lists every online device"),
+            sections(&inventories)
+        );
+        assert_eq!(
+            select_sections(&inventories, Some("g604")).expect("case-insensitive match"),
+            [Section {
+                name: "G604".into(),
+                target: SectionTarget::Tables(DeviceRoute::Unifying {
+                    receiver_uid: "ls-uid".into(),
+                    slot: 1,
+                }),
+            }]
+        );
+        assert_eq!(
+            select_sections(&inventories, Some("m510")).expect("HID++ 1.0 device stays reported"),
+            [Section {
+                name: "M510".into(),
+                target: SectionTarget::Hidpp10(CandidateRoute::Resolved(slot(1))),
+            }]
+        );
+    }
+
+    #[test]
+    fn device_filter_enforces_exact_match_ambiguity_and_shared_route_rules() {
+        let exact_vs_longer = [
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "MX Master 3S for Mac".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xb043,
+                    unique_id: None,
+                },
+                paired: vec![PairedDevice {
+                    codename: Some("MX Master 3S for Mac".into()),
+                    ..online(DIRECT_DEVICE_INDEX)
+                }],
+            },
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "MX Master 3S".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xb034,
+                    unique_id: None,
+                },
+                paired: vec![PairedDevice {
+                    codename: Some("MX Master 3S".into()),
+                    ..online(DIRECT_DEVICE_INDEX)
+                }],
+            },
+        ];
+        assert_eq!(
+            select_sections(&exact_vs_longer, Some("mx master 3s"))
+                .expect("exact match wins over longer name"),
+            [Section {
+                name: "MX Master 3S".into(),
+                target: SectionTarget::Tables(DeviceRoute::Direct {
+                    vendor_id: 0x046d,
+                    product_id: 0xb034,
+                }),
+            }]
+        );
+        let ambiguous = select_sections(&exact_vs_longer, Some("mx"))
+            .expect_err("ambiguous substring must be refused")
+            .to_string();
+        assert!(
+            ambiguous.contains("several online devices match `--device mx`"),
+            "{ambiguous}"
+        );
+
+        let shared_route = [
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "MX Master 3S".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xb034,
+                    unique_id: None,
+                },
+                paired: vec![PairedDevice {
+                    codename: Some("MX Master 3S".into()),
+                    ..online(DIRECT_DEVICE_INDEX)
+                }],
+            },
+            DeviceInventory {
+                receiver: ReceiverInfo {
+                    name: "MX Master 3S (work)".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xb034,
+                    unique_id: None,
+                },
+                paired: vec![PairedDevice {
+                    codename: Some("MX Master 3S (work)".into()),
+                    ..online(DIRECT_DEVICE_INDEX)
+                }],
+            },
+        ];
+        let shared = select_sections(&shared_route, Some("(work)"))
+            .expect_err("shared direct route must be refused")
+            .to_string();
+        assert!(
+            shared.contains("several online devices share the route"),
+            "{shared}"
+        );
+    }
+
+    #[test]
+    fn missing_receiver_id_is_reported_without_fabricating_a_direct_route() {
+        let inventories = [DeviceInventory {
+            receiver: ReceiverInfo {
+                name: "Lightspeed Receiver".into(),
+                vendor_id: 0x046d,
+                product_id: 0xc53f,
+                unique_id: None,
+            },
+            paired: vec![PairedDevice {
+                codename: Some("G604".into()),
+                ..online(1)
+            }],
+        }];
+
+        assert_eq!(
+            sections(&inventories),
+            [Section {
+                name: "G604".into(),
+                target: SectionTarget::MissingReceiverId(MissingReceiverRoute {
+                    receiver_name: "Lightspeed Receiver".into(),
+                    vendor_id: 0x046d,
+                    product_id: 0xc53f,
+                    slot: 1,
+                }),
+            }]
+        );
+
+        let err = select_sections(&inventories, Some("G604"))
+            .expect_err("filtered features must refuse an online device without a safe route")
+            .to_string();
+        assert!(err.contains("`G604` is online at slot 1"), "{err}");
+        assert!(err.contains("Lightspeed Receiver"), "{err}");
+        assert!(err.contains("046d:c53f"), "{err}");
+        assert!(err.contains("unique ID could not be read"), "{err}");
     }
 }

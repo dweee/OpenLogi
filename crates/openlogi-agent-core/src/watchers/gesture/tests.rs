@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::runtime::ActionRequest;
 use crate::watchers::retry::wait_for_deadline;
 use openlogi_core::binding::{Action, Binding, ButtonId, GestureDirection};
 use openlogi_core::config::{ThumbwheelSensitivity, VerticalScrollSensitivity};
@@ -280,6 +281,48 @@ async fn input_accepted_during_restoration_precedes_session_done() {
         Some(SessionEvent::Done(done)) => assert_eq!(done.session, id),
         _ => panic!("Done must follow the last accepted input"),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn inputs_read_late_keep_the_pauses_between_their_arrivals() {
+    let id = session_id(7);
+    let (events, mut event_rx) = mpsc::unbounded_channel();
+    let (session_tx, session_rx) = mpsc::unbounded_channel();
+    let _forwarder = spawn_input_forwarder(
+        physical_key(),
+        id.clone(),
+        session_rx,
+        events,
+        diverted_record(&id, &SharedHookMaps::default()),
+    );
+    let notch = CapturedInput::MainWheel {
+        delta: 1,
+        per_notch: std::num::NonZeroU8::MIN,
+    };
+    let start = Instant::now();
+    for _ in 0..3 {
+        session_tx
+            .send(notch)
+            .expect("the capture forwarder should remain open");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let mut arrivals = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for _ in 0..3 {
+            match event_rx.recv().await {
+                Some(SessionEvent::Input(event)) => arrivals.push(event.arrived - start),
+                _ => panic!("each notch must be forwarded"),
+            }
+        }
+    })
+    .await
+    .expect("every notch should be forwarded");
+    assert_eq!(
+        arrivals,
+        [0, 40, 80].map(Duration::from_millis),
+        "a manager busy with another device reads them all at once"
+    );
 }
 
 /// #2158: the session's own forwarder tells the hook which buttons it
@@ -960,10 +1003,254 @@ async fn pending_restore_follows_a_disabled_devices_latest_route() {
 
 #[tokio::test]
 async fn a_pointer_only_plan_refresh_keeps_a_held_gesture() {
+    let mut fixture = GestureFixture::new();
+    let dispatcher = &mut fixture.dispatcher;
+    let mut held = plan();
+    held.dispatch.gesture_bindings.insert(
+        ButtonId::GestureButton,
+        [(GestureDirection::Left, Action::PreviousDesktop)].into(),
+    );
+    let mut session = live_session_from_plan(7, held.clone());
+    let id = session.id().clone();
+    dispatcher.dispatch(
+        &id,
+        session.dispatch(),
+        CapturedInput::ButtonDown(ButtonId::GestureButton),
+        std::time::Instant::now(),
+    );
+    assert!(dispatcher.holds_gesture_press(&id, ButtonId::GestureButton));
+
+    // The swipe switched desktops, leaving the pointer over another window
+    // (#1634): the republished plan differs only in its pointer target.
+    let mut moved = held;
+    moved.dispatch.pointer = Some(crate::runtime::PointerSelection::new(
+        openlogi_hook::PointerTarget::Desktop,
+        std::collections::BTreeSet::new(),
+    ));
+    reconcile_session(
+        &mut session,
+        Some((&moved.target, &moved.dispatch)),
+        dispatcher,
+    );
+    assert!(
+        dispatcher.holds_gesture_press(&id, ButtonId::GestureButton),
+        "a pointer-only refresh must not end the hold that caused it"
+    );
+
+    // A real binding change still ends every admitted press.
+    let mut rebound = moved;
+    rebound.dispatch.gesture_bindings.insert(
+        ButtonId::GestureButton,
+        [(GestureDirection::Left, Action::Copy)].into(),
+    );
+    reconcile_session(
+        &mut session,
+        Some((&rebound.target, &rebound.dispatch)),
+        dispatcher,
+    );
+    assert!(!dispatcher.holds_gesture_press(&id, ButtonId::GestureButton));
+}
+
+struct GestureFixture {
+    dispatcher: InputDispatcher,
+    requests: mpsc::UnboundedReceiver<ActionRequest>,
+    actions: crate::runtime::ActionRuntime,
+    _scroll: crate::runtime::scroll::ScrollRuntime,
+    _signal: openlogi_hid::DeviceIoSignal,
+}
+
+impl GestureFixture {
+    fn new() -> Self {
+        use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+        let (signal, device_io) = openlogi_hid::device_io_channel();
+        let (tx, requests) = mpsc::unbounded_channel();
+        let device_access = DeviceAccess {
+            channel: CaptureChannelSlot::default(),
+            registry: openlogi_hid::ChannelRegistry::default(),
+            receiver_access: ReceiverAccess::default(),
+            device_io,
+            transport_turns: crate::hardware::TransportTurns::default(),
+        };
+        let actions =
+            crate::runtime::ActionRuntime::new(Arc::default(), Arc::default(), device_access, tx)
+                .unwrap();
+        let scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+            false,
+            VerticalScrollSensitivity::default(),
+        )))
+        .unwrap();
+        let dispatcher = InputDispatcher::new(GestureOutputs::new(
+            actions.dispatcher(),
+            scroll.input(),
+            Arc::default(),
+        ));
+
+        Self {
+            dispatcher,
+            requests,
+            actions,
+            _scroll: scroll,
+            _signal: signal,
+        }
+    }
+
+    async fn swipe(
+        &mut self,
+        plan: &DispatchPlan,
+        button: ButtonId,
+        directions: &[GestureDirection],
+    ) -> Vec<ActionRequest> {
+        let session = session_id(7);
+        let mut send = |input| {
+            self.dispatcher
+                .dispatch(&session, plan, input, std::time::Instant::now());
+        };
+        send(CapturedInput::ButtonDown(button));
+        for &direction in directions {
+            send(CapturedInput::Gesture(button, direction));
+        }
+        send(CapturedInput::ButtonUp(button));
+
+        // A page turn on the same queue marks the end of this swipe's
+        // requests, even if the worker dropped the action.
+        self.actions.dispatcher().dispatch_hidpp_button_pulse(
+            &session,
+            ButtonId::Forward,
+            Some(&Binding::Single(Action::NextKeypadPage)),
+            None,
+        );
+        let mut before = Vec::new();
+        loop {
+            let request = tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+                .await
+                .expect("timed out waiting for the page turn")
+                .expect("action worker stopped");
+            if matches!(request, ActionRequest::TurnKeypadPage { .. }) {
+                return before;
+            }
+            // These tests verify haptic tap emission and ordering against the
+            // dispatched action request; overlay feedback/hint notifications on
+            // the same channel are covered by the gesture-hint tests below.
+            if matches!(
+                request,
+                ActionRequest::ActionPerformed { .. }
+                    | ActionRequest::GestureHoldStarted { .. }
+                    | ActionRequest::GestureHoldEnded { .. }
+            ) {
+                continue;
+            }
+            before.push(request);
+        }
+    }
+}
+
+/// No DPI presets are set, so cycling exercises dispatch without host input.
+fn gesture_plan() -> DispatchPlan {
+    use GestureDirection::{Click, Down, Left, Right};
+
+    let mut plan = plan().dispatch;
+    plan.gesture_haptics = Some(route());
+    plan.gesture_bindings.insert(
+        ButtonId::GestureButton,
+        [
+            (Left, Action::CycleDpiPresets),
+            (Right, Action::None),
+            (Down, Action::ShowActionsRing),
+            (Click, Action::CycleDpiPresets),
+        ]
+        .into(),
+    );
+    plan
+}
+
+#[tokio::test]
+async fn a_swipe_that_runs_its_action_taps_its_own_mouse() {
+    use GestureDirection::{Click, Left, Right, Up};
+
+    let mut fixture = GestureFixture::new();
+    let plan = gesture_plan();
+    let button = ButtonId::GestureButton;
+    let tap = ActionRequest::GestureTap { route: route() };
+    let repeated = fixture.swipe(&plan, button, &[Left, Left]).await;
+    assert_eq!(repeated, [tap.clone(), tap]);
+
+    let silent = fixture.swipe(&plan, button, &[Click, Right, Up]).await;
+    assert!(
+        silent.is_empty(),
+        "click, do-nothing and unbound gestures stay silent"
+    );
+}
+
+#[tokio::test]
+async fn a_gesture_tap_follows_the_action_request() {
+    let mut fixture = GestureFixture::new();
+    let mut plan = gesture_plan();
+    let mouse = DeviceRoute::Bolt {
+        receiver_uid: "receiver".into(),
+        slot: 2,
+    };
+    plan.gesture_haptics = Some(mouse.clone());
+    let requests = fixture
+        .swipe(&plan, ButtonId::GestureButton, &[GestureDirection::Down])
+        .await;
+    assert_eq!(
+        requests,
+        [
+            ActionRequest::ShowActionsRing {
+                device_key: Some("mouse-a".into()),
+                ring: None,
+            },
+            ActionRequest::GestureTap { route: mouse }
+        ]
+    );
+}
+
+#[tokio::test]
+async fn gesture_taps_stay_silent_when_off_and_for_side_gestures() {
+    use ButtonId::{Back, GestureButton};
+    use GestureDirection::Down;
+
+    let mut fixture = GestureFixture::new();
+    let mut plan = gesture_plan();
+    plan.side_gesture_bindings
+        .insert(Back, [(Down, Action::ShowActionsRing)].into());
+    let action_only = [ActionRequest::ShowActionsRing {
+        device_key: Some("mouse-a".into()),
+        ring: None,
+    }];
+    assert_eq!(fixture.swipe(&plan, Back, &[Down]).await, action_only);
+
+    plan.gesture_haptics = None;
+    assert_eq!(
+        fixture.swipe(&plan, GestureButton, &[Down]).await,
+        action_only
+    );
+}
+
+#[tokio::test]
+async fn a_swipe_whose_action_is_dropped_taps_nothing() {
+    let mut fixture = GestureFixture::new();
+    let mut plan = gesture_plan();
+    plan.pointer = Some(crate::runtime::PointerSelection::new(
+        openlogi_hook::PointerTarget::Unsupported,
+        std::collections::BTreeSet::from([ButtonId::GestureButton]),
+    ));
+    let requests = fixture
+        .swipe(&plan, ButtonId::GestureButton, &[GestureDirection::Left])
+        .await;
+    assert!(requests.is_empty());
+}
+
+/// With the smooth wheel on, the main wheel's turns reach only this session,
+/// so it runs what they are bound to, for the device that turned.
+#[tokio::test]
+async fn a_diverted_main_wheel_runs_its_bound_action_once_per_notch() {
+    use crate::runtime::ActionRequest;
     use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
 
     let (_signal, device_io) = openlogi_hid::device_io_channel();
-    let (ring, _ring_rx) = mpsc::unbounded_channel();
+    let (ring, mut requests) = mpsc::unbounded_channel();
     let device_access = DeviceAccess {
         channel: CaptureChannelSlot::default(),
         registry: openlogi_hid::ChannelRegistry::default(),
@@ -984,50 +1271,209 @@ async fn a_pointer_only_plan_refresh_keeps_a_held_gesture() {
         scroll.input(),
         Arc::default(),
     ));
+    let mut plan = plan().dispatch;
+    // Both directions, so the host's natural-scrolling setting cannot turn
+    // the test into one that posts a real scroll.
+    for button in ButtonId::WHEEL_ROTATION {
+        plan.bindings
+            .insert(button, Binding::Single(Action::ShowActionsRing));
+    }
+    let id = session_id(7);
+    let per_notch = std::num::NonZeroU8::new(15).unwrap();
+    let mut turn = |delta| {
+        dispatcher.dispatch(
+            &id,
+            &plan,
+            CapturedInput::MainWheel { delta, per_notch },
+            std::time::Instant::now(),
+        );
+        std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>()
+    };
 
-    let mut held = plan();
-    held.dispatch.gesture_bindings.insert(
-        ButtonId::GestureButton,
-        [(GestureDirection::Left, Action::PreviousDesktop)].into(),
-    );
-    let mut session = live_session_from_plan(7, held.clone());
-    let id = session.id().clone();
-    dispatcher.dispatch(
-        &id,
-        session.dispatch(),
-        CapturedInput::ButtonDown(ButtonId::GestureButton),
-    );
-    assert!(dispatcher.holds_gesture_press(&id, ButtonId::GestureButton));
+    let fired = ActionRequest::ShowActionsRing {
+        device_key: Some("mouse-a".into()),
+        ring: None,
+    };
+    for _ in 0..14 {
+        assert_eq!(turn(1), []);
+    }
+    assert_eq!(turn(1), std::slice::from_ref(&fired));
+    assert_eq!(turn(-30), [fired.clone(), fired]);
 
-    // The swipe switched desktops, leaving the pointer over another window
-    // (#1634): the republished plan differs only in its pointer target.
-    let mut moved = held;
-    moved.dispatch.pointer = Some(crate::runtime::PointerSelection::new(
-        openlogi_hook::PointerTarget::Desktop,
-        std::collections::BTreeSet::new(),
+    scroll.shutdown();
+    actions.shutdown();
+}
+
+/// A held gesture source asks for its hint and ends it on the first swipe or
+/// on release; a source with no swipe never asks.
+#[tokio::test]
+async fn a_held_gesture_button_asks_for_its_hint_until_a_swipe_or_release() {
+    use crate::runtime::ActionRequest;
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+    let (_signal, device_io) = openlogi_hid::device_io_channel();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let device_access = DeviceAccess {
+        channel: CaptureChannelSlot::default(),
+        registry: openlogi_hid::ChannelRegistry::default(),
+        receiver_access: ReceiverAccess::default(),
+        device_io,
+        transport_turns: crate::hardware::TransportTurns::default(),
+    };
+    let mut actions =
+        crate::runtime::ActionRuntime::new(Arc::default(), Arc::default(), device_access, requests)
+            .unwrap();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+    )))
+    .unwrap();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
     ));
-    reconcile_session(
-        &mut session,
-        Some((&moved.target, &moved.dispatch)),
-        &mut dispatcher,
+    // With no DPI mouse attached, cycling DPI sends nothing to the host.
+    let gestures: std::collections::BTreeMap<_, _> = [
+        (GestureDirection::Click, Action::CycleDpiPresets),
+        (GestureDirection::Left, Action::CycleDpiPresets),
+    ]
+    .into();
+    let mut held = plan();
+    held.dispatch
+        .gesture_bindings
+        .insert(ButtonId::GestureButton, gestures.clone());
+    let session = live_session_from_plan(7, held);
+    let id = session.id().clone();
+    let mut next_hint = async || loop {
+        let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("a request arrives")
+            .expect("the dispatcher still holds its sender");
+        if matches!(
+            request,
+            ActionRequest::GestureHoldStarted { .. } | ActionRequest::GestureHoldEnded { .. }
+        ) {
+            return request;
+        }
+    };
+
+    let now = std::time::Instant::now();
+    let down = CapturedInput::ButtonDown(ButtonId::GestureButton);
+    dispatcher.dispatch(&id, session.dispatch(), down, now);
+    let ActionRequest::GestureHoldStarted {
+        hold,
+        gestures: asked,
+    } = next_hint().await
+    else {
+        panic!("the press asks for its hint first");
+    };
+    assert_eq!(asked, gestures);
+    let swipe = CapturedInput::Gesture(ButtonId::GestureButton, GestureDirection::Left);
+    dispatcher.dispatch(&id, session.dispatch(), swipe, now);
+    assert_eq!(
+        next_hint().await,
+        ActionRequest::GestureHoldEnded { hold },
+        "the swipe ends the hint"
     );
-    assert!(
-        dispatcher.holds_gesture_press(&id, ButtonId::GestureButton),
-        "a pointer-only refresh must not end the hold that caused it"
+    let up = CapturedInput::ButtonUp(ButtonId::GestureButton);
+    dispatcher.dispatch(&id, session.dispatch(), up, now);
+
+    dispatcher.dispatch(&id, session.dispatch(), down, now);
+    let ActionRequest::GestureHoldStarted { hold, .. } = next_hint().await else {
+        panic!("a new press asks again");
+    };
+    dispatcher.dispatch(&id, session.dispatch(), up, now);
+    assert_eq!(
+        next_hint().await,
+        ActionRequest::GestureHoldEnded { hold },
+        "the release ends the hint"
     );
 
-    // A real binding change still ends every admitted press.
-    let mut rebound = moved;
-    rebound.dispatch.gesture_bindings.insert(
-        ButtonId::GestureButton,
-        [(GestureDirection::Left, Action::Copy)].into(),
+    scroll.shutdown();
+    actions.shutdown();
+}
+
+/// Canceling every press with the capture plan unchanged (a settings reload)
+/// ends the hint at once; the stale press's swipe runs nothing, and its
+/// release does not touch the hint of the press after it.
+#[tokio::test]
+async fn a_reload_cancels_the_hint_and_rejects_the_stale_swipe() {
+    use crate::runtime::ActionRequest;
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+
+    let (_signal, device_io) = openlogi_hid::device_io_channel();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let device_access = DeviceAccess {
+        channel: CaptureChannelSlot::default(),
+        registry: openlogi_hid::ChannelRegistry::default(),
+        receiver_access: ReceiverAccess::default(),
+        device_io,
+        transport_turns: crate::hardware::TransportTurns::default(),
+    };
+    let mut actions =
+        crate::runtime::ActionRuntime::new(Arc::default(), Arc::default(), device_access, requests)
+            .unwrap();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+    )))
+    .unwrap();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
+    ));
+    // With no DPI mouse attached, cycling DPI sends nothing to the host.
+    let gestures: std::collections::BTreeMap<_, _> = [
+        (GestureDirection::Click, Action::CycleDpiPresets),
+        (GestureDirection::Left, Action::CycleDpiPresets),
+    ]
+    .into();
+    let mut held = plan();
+    held.dispatch
+        .gesture_bindings
+        .insert(ButtonId::GestureButton, gestures);
+    let session = live_session_from_plan(7, held);
+    let id = session.id().clone();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("a request arrives")
+            .expect("the dispatcher still holds its sender")
+    };
+
+    let now = std::time::Instant::now();
+    let down = CapturedInput::ButtonDown(ButtonId::GestureButton);
+    let up = CapturedInput::ButtonUp(ButtonId::GestureButton);
+    let swipe = CapturedInput::Gesture(ButtonId::GestureButton, GestureDirection::Left);
+    dispatcher.dispatch(&id, session.dispatch(), down, now);
+    let ActionRequest::GestureHoldStarted { hold: stale, .. } = next().await else {
+        panic!("the press asks for its hint first");
+    };
+
+    actions.dispatcher().cancel_all_buttons();
+    assert_eq!(next().await, ActionRequest::GestureHoldsCanceled);
+
+    // The stale swipe ends the stale lease and runs nothing: the next request
+    // is that end, not the swipe's action.
+    dispatcher.dispatch(&id, session.dispatch(), swipe, now);
+    assert_eq!(
+        next().await,
+        ActionRequest::GestureHoldEnded { hold: stale }
     );
-    reconcile_session(
-        &mut session,
-        Some((&rebound.target, &rebound.dispatch)),
-        &mut dispatcher,
+    dispatcher.dispatch(&id, session.dispatch(), up, now);
+
+    dispatcher.dispatch(&id, session.dispatch(), down, now);
+    let ActionRequest::GestureHoldStarted { hold: fresh, .. } = next().await else {
+        panic!("a new press asks for its own hint");
+    };
+    assert_ne!(fresh, stale);
+    dispatcher.dispatch(&id, session.dispatch(), up, now);
+    assert_eq!(
+        next().await,
+        ActionRequest::GestureHoldEnded { hold: fresh }
     );
-    assert!(!dispatcher.holds_gesture_press(&id, ButtonId::GestureButton));
 
     scroll.shutdown();
     actions.shutdown();

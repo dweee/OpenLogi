@@ -18,7 +18,7 @@ use futures_lite::StreamExt as _;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::{ArmedCapture, ReportingChangeStream};
+use super::{ArmedCapture, ArmedReporting, RepairGuard, ReportingChangeStream, ReprogControlsV4};
 use crate::reprog_controls::CidReportingChangeEcho;
 
 /// The span over which the re-diverts of one control are counted.
@@ -94,6 +94,8 @@ pub(super) struct ReportingChanges {
     /// subscription has closed.
     changes: Option<ReportingChangeStream>,
     budget: RedivertBudget,
+    // The wheel may recover before every control has answered.
+    verification_pending: bool,
 }
 
 impl ReportingChanges {
@@ -101,6 +103,7 @@ impl ReportingChanges {
         Self {
             changes,
             budget: RedivertBudget::default(),
+            verification_pending: false,
         }
     }
 
@@ -115,6 +118,39 @@ impl ReportingChanges {
                 return echo;
             }
             self.changes = None;
+        }
+    }
+
+    /// A wheel reset can also clear the button diversions. Check each one
+    /// before writing so that intact controls and new remaps survive.
+    pub(super) async fn verify_after_reset<A: ArmedCapture>(
+        &mut self,
+        armed: &A,
+        wheel_reset: bool,
+        guard: &RepairGuard<'_>,
+    ) {
+        if !wheel_reset && !self.verification_pending {
+            return;
+        }
+        self.verification_pending = false;
+        if let Some((controls, reporting)) = armed.armed_reporting() {
+            for &owned in reporting {
+                if !guard.current() {
+                    self.verification_pending = true;
+                    break;
+                }
+                if !verify_control(
+                    controls,
+                    owned,
+                    &mut self.budget,
+                    A::NAME,
+                    Source::Wheel(guard),
+                )
+                .await
+                {
+                    self.verification_pending = true;
+                }
+            }
         }
     }
 
@@ -150,45 +186,85 @@ async fn redivert_after<A: ArmedCapture>(
         );
         return;
     };
-    // The echo holds only the settings that the other client wrote, so read
-    // the whole reporting state back.
+    debug!(
+        capture = A::NAME,
+        ?echo,
+        "checking a control changed by another client"
+    );
+    verify_control(controls, owned, budget, A::NAME, Source::Foreign(echo)).await;
+}
+
+enum Source<'a> {
+    Wheel(&'a RepairGuard<'a>),
+    Foreign(CidReportingChangeEcho),
+}
+
+/// Return true if reporting was intact or the device accepted the repair.
+async fn verify_control(
+    controls: &ReprogControlsV4,
+    owned: ArmedReporting,
+    budget: &mut RedivertBudget,
+    capture: &'static str,
+    trigger: Source<'_>,
+) -> bool {
+    let cid = owned.cid;
+    let source = match trigger {
+        Source::Foreign(_) => "another client",
+        Source::Wheel(_) => "wheel recovery",
+    };
+    // Read the full state. A change notification contains only the fields written.
     let current = match controls.get_cid_reporting(cid).await {
         Ok(current) => current,
         Err(error) => {
-            warn!(cid = format_args!("{cid:#06x}"), capture = A::NAME, %error, "cannot read a control that another client changed — leaving it until the next re-arm");
-            return;
+            warn!(capture, source, cid = format_args!("{cid:#06x}"), %error, "cannot verify captured control");
+            return false;
         }
     };
     let Some(change) = owned.redivert_change(current) else {
         debug!(
+            capture,
             cid = format_args!("{cid:#06x}"),
-            capture = A::NAME,
-            ?echo,
-            "another client changed a captured control; its diversion still holds"
+            "control remains diverted"
         );
-        return;
+        return true;
     };
+    if let Source::Wheel(guard) = trigger
+        && !guard.can_write().await
+    {
+        return false;
+    }
     match budget.take(cid, Instant::now()) {
         Redivert::Allowed => {}
         Redivert::Exhausted => {
             warn!(
+                capture,
+                source,
                 cid = format_args!("{cid:#06x}"),
-                capture = A::NAME,
-                "another client keeps undoing a captured control's diversion — leaving it native for now"
+                "control repeatedly lost diversion, leaving it native for now"
             );
-            return;
+            return false;
         }
-        Redivert::StillExhausted => return,
+        Redivert::StillExhausted => return false,
     }
-    info!(
-        cid = format_args!("{cid:#06x}"),
-        capture = A::NAME,
-        ?echo,
-        "another client undid a captured control's diversion — diverting it again"
-    );
-    if let Err(error) = controls.set_cid_reporting_full(cid, change).await {
-        warn!(cid = format_args!("{cid:#06x}"), capture = A::NAME, %error, "re-divert after another client's change failed — control stays native until the next re-arm");
+    if let Source::Foreign(echo) = trigger {
+        info!(
+            capture,
+            cid = format_args!("{cid:#06x}"),
+            ?echo,
+            "another client undid a captured control's diversion, restoring it"
+        );
+    } else {
+        info!(
+            capture,
+            cid = format_args!("{cid:#06x}"),
+            "restoring a lost control diversion"
+        );
     }
+    if let Err(error) = controls.repair_reporting(cid, change).await {
+        warn!(capture, source, cid = format_args!("{cid:#06x}"), %error, "failed to restore control diversion");
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

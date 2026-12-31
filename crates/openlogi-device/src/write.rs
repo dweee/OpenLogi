@@ -46,8 +46,9 @@ pub use backlight::{get_backlight, get_backlight_on, update_backlight, update_ba
 pub use button_spy::{ButtonSpyError, ButtonSpyWatch, watch_button_spy};
 pub use diagnostics::{
     FeatureEntry, FirmwareEntity, FirmwareEntityInfo, RAW_BATTERY_FEATURES, RAW_FEATURE_PARAMS,
-    RawFeatureAnswers, RawFeatureCall, RawFeatureReply, ReprogControlEntry, dump_features,
-    dump_firmware_entities, dump_reprog_controls, raw_feature_calls, read_battery_raw,
+    RawFeatureAnswers, RawFeatureCall, RawFeatureReply, ReprogControlEntry, ReprogControlReporting,
+    dump_features, dump_firmware_entities, dump_reprog_controls, dump_reprog_reporting,
+    raw_feature_calls, read_battery_raw, release_reprog_controls,
 };
 pub use disable_keys::{
     get_disable_keys, get_disable_keys_on, set_disable_keys, set_disable_keys_on,
@@ -67,10 +68,10 @@ pub use error::{HidppFeatureErrorKind, HidppOperation, WriteError};
 pub use fn_lock::{get_fn_lock, get_fn_lock_on, set_fn_lock, set_fn_lock_on};
 pub use force_sensing::{get_force_sensing_on, set_force_sensing_on};
 pub use haptic::{
-    HapticRestore, HapticRestoreOutcome, ensure_haptics_armed_on, play_haptic, play_haptic_on,
-    restore_haptics_on,
+    HapticInfo, HapticRestore, HapticRestoreOutcome, diagnose_haptics, ensure_haptics_armed_on,
+    play_haptic, play_haptic_on, restore_haptics_on,
 };
-pub use hidpp::feature::haptic_feedback::HapticWaveform;
+pub use hidpp::feature::haptic_feedback::{HapticIntensity, HapticWaveform};
 pub use hidpp::feature::multi_platform::OsMask;
 pub use hires_wheel::{
     ScrollReportingTarget, ScrollResolution, ScrollWheelMode, get_scroll_wheel_mode,
@@ -90,7 +91,13 @@ pub use litra::{
     encode_command as encode_litra_command, find_litra, litra_model_for_route, matches_litra,
     read_state as read_litra_state, watch as watch_litra,
 };
-pub use onboard::{get_onboard, get_onboard_on};
+pub use onboard::{
+    ButtonDescriptor, FactoryProfileInspection, Format3Error, MIN_BATTERY_FOR_RADIO_SAVE,
+    OnboardProfileSector, OnboardProfileWriteError, OnboardProfileWriteOptions,
+    OnboardProfileWriteOutcome, OnboardProfilesInfo, crc16_ccitt, get_onboard, get_onboard_on,
+    inspect_factory_profile, read_onboard_profile, read_onboard_profile_on, special_code,
+    write_onboard_profile_verified, write_onboard_profile_verified_on,
+};
 pub use openlogi_core::hid::{DisableKeysMask, DisableKeysState};
 pub use openlogi_core::hid::{
     EasySwitchHosts, EasySwitchSlot, HostConnection, HostOsInfo, HostOsKind,

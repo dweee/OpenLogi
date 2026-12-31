@@ -43,6 +43,11 @@ impl ReprogControlsFeature {
     }
 
     /// Returns the current reporting/remapping state for `cid`.
+    ///
+    /// A reply echoing another control yields
+    /// [`Hidpp20Error::UnsupportedResponse`]: its state is that control's. Every
+    /// `getCidReporting` shares one header, so a reply that arrives after its
+    /// request was given up on can answer the read of the next control.
     pub async fn get_cid_reporting(&self, cid: ControlId) -> Result<CidReporting, Hidpp20Error> {
         let [cid_hi, cid_lo] = cid.0.to_be_bytes();
         let payload = self
@@ -50,7 +55,11 @@ impl ReprogControlsFeature {
             .call(2, [cid_hi, cid_lo, 0])
             .await?
             .extend_payload();
-        Ok(CidReporting::from_payload(payload))
+        let reporting = CidReporting::from_payload(payload);
+        if reporting.cid != cid {
+            return Err(Hidpp20Error::UnsupportedResponse);
+        }
+        Ok(reporting)
     }
 
     /// Applies reporting/remapping changes for `cid`.
@@ -65,12 +74,36 @@ impl ReprogControlsFeature {
         cid: ControlId,
         change: CidReportingChange,
     ) -> Result<CidReportingChangeEcho, Hidpp20Error> {
-        let payload = self
-            .endpoint
-            .call_long(3, change.to_payload(cid))
-            .await?
-            .extend_payload();
-        Ok(CidReportingChangeEcho::from_payload(payload))
+        self.set_reporting(cid, change, crate::protocol::WriteCompletion::Bounded)
+            .await
+    }
+
+    /// Apply reporting changes and wait for the native write before timing the reply.
+    /// The caller must drive this future to completion before releasing the control.
+    pub async fn set_cid_reporting_write_through(
+        &self,
+        cid: ControlId,
+        change: CidReportingChange,
+    ) -> Result<CidReportingChangeEcho, Hidpp20Error> {
+        self.set_reporting(cid, change, crate::protocol::WriteCompletion::Drain)
+            .await
+    }
+
+    async fn set_reporting(
+        &self,
+        cid: ControlId,
+        change: CidReportingChange,
+        completion: crate::protocol::WriteCompletion,
+    ) -> Result<CidReportingChangeEcho, Hidpp20Error> {
+        use crate::protocol::WriteCompletion;
+        let args = change.to_payload(cid);
+        let response = match completion {
+            WriteCompletion::Bounded => self.endpoint.call_long(3, args).await,
+            WriteCompletion::Drain => self.endpoint.call_long_write_through(3, args).await,
+        }?;
+        Ok(CidReportingChangeEcho::from_payload(
+            response.extend_payload(),
+        ))
     }
 
     /// Returns feature-level capabilities.

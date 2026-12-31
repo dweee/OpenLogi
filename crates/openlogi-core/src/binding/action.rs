@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use super::application_target::ApplicationTarget;
 use super::category::Category;
+use super::custom_shortcut::CustomShortcut;
+use super::gamepad::GamepadButton;
 use super::key_combo::KeyCombo;
+use super::key_macro::KeyMacro;
 use super::modifiers::BareModifiers;
 
 /// What pressing a [`ButtonId`](crate::binding::ButtonId) should do.
@@ -151,9 +154,9 @@ pub enum Action {
     ///
     /// Holds the structured chord data so `openlogi_inject::execute` can post the
     /// real keystroke (macOS: CGEventPost with the encoded modifier flags).
-    /// The `display` field is used by [`Action::label`] so the popover
-    /// shows the user-friendly chord name.
-    CustomShortcut(KeyCombo),
+    /// [`Action::label`] shows the shortcut's optional user-chosen name, or
+    /// the chord when it has none.
+    CustomShortcut(CustomShortcut),
 
     // ── System (appended) ────────────────────────────────────────────────────
     /// Put the computer to sleep. Appended after `CustomShortcut` because the
@@ -264,6 +267,38 @@ pub enum Action {
     EasySwitchChannel2,
     /// Move the device to its third Easy-Switch channel.
     EasySwitchChannel3,
+    /// Play a timed keyboard macro: key presses, holds, releases and pauses
+    /// written in the macro text syntax (`docs/MACROS.md`). Unlike
+    /// [`Action::Workflow`], whose `PressKey` step is an instantaneous tap, a
+    /// macro controls how long each key is held and may hold one key across
+    /// other steps.
+    ///
+    /// The injector plays it off the caller's thread, and ignores a trigger
+    /// that arrives while a macro is still playing. Appended — variant order
+    /// is wire format.
+    Macro(KeyMacro),
+    /// Play the macro saved under this name in the config's `[macros]`
+    /// library. The binding stores only the name, so editing the saved macro
+    /// changes every binding that names it. A name the library no longer
+    /// holds plays nothing. Appended — variant order is wire format.
+    SavedMacro(String),
+    /// Hold a button of the pressing mouse's virtual gamepad for the lifetime
+    /// of the physical press, so games and the browser Gamepad API read the
+    /// mouse button as a controller button.
+    ///
+    /// A button runs this when the mouse's gamepad maps it
+    /// ([`Config::virtual_gamepad`](crate::config::Config::virtual_gamepad));
+    /// the action picker does not offer it. Lifecycle: the button goes down
+    /// on press start and up on every terminal outcome. A one-shot dispatcher
+    /// with no release context does nothing, as for [`Action::HoldModifier`]:
+    /// a tap shorter than a game's poll interval is never seen. Appended —
+    /// variant order is wire format.
+    GamepadButton(GamepadButton),
+    /// Open the device's Actions Ring of this name
+    /// ([`ActionRingConfig::rings`](super::ActionRingConfig::rings)) at the
+    /// pointer, as [`Action::ShowActionsRing`] opens its main ring. Appended —
+    /// variant order is wire format.
+    ShowNamedActionsRing(String),
 }
 
 /// Which of a held chord's keys stay down for the lifetime of the press.
@@ -409,7 +444,7 @@ macro_rules! derive_action_core {
                 match self {
                     $( Action::$variant => $label.into(), )*
                     Action::SetDpiPreset(i) => format!("DPI Preset {}", i + 1),
-                    Action::CustomShortcut(combo) => combo.rendered_label(),
+                    Action::CustomShortcut(shortcut) => shortcut.display_label(),
                     Action::TypeText(s) => format!("Type \"{s}\""),
                     Action::RunAppleScript(_) => "Run AppleScript".into(),
                     Action::RunShellCommand(_) => "Run Command".into(),
@@ -423,6 +458,10 @@ macro_rules! derive_action_core {
                         None => format!("Tap {}", combo.rendered_key()),
                     },
                     Action::HoldModifier(mods) => format!("Hold {}", mods.rendered_label()),
+                    Action::Macro(key_macro) => key_macro.label(),
+                    Action::SavedMacro(name) => format!("Macro: {name}"),
+                    Action::GamepadButton(button) => format!("Gamepad {}", button.name()),
+                    Action::ShowNamedActionsRing(name) => format!("Ring: {name}"),
                 }
             }
 
@@ -444,7 +483,11 @@ macro_rules! derive_action_core {
                     | Action::OpenApplication(_)
                     | Action::HoldShortcut(_)
                     | Action::TapKeyHoldingModifiers(_)
-                    | Action::HoldModifier(_) => None,
+                    | Action::HoldModifier(_)
+                    | Action::Macro(_)
+                    | Action::SavedMacro(_)
+                    | Action::GamepadButton(_)
+                    | Action::ShowNamedActionsRing(_) => None,
                 }
             }
 
@@ -475,9 +518,14 @@ macro_rules! derive_action_core {
                     | Action::Workflow(_)
                     | Action::HoldShortcut(_)
                     | Action::TapKeyHoldingModifiers(_)
-                    | Action::HoldModifier(_) => Category::Editing,
+                    | Action::HoldModifier(_)
+                    | Action::Macro(_)
+                    | Action::SavedMacro(_) => Category::Editing,
                     Action::SetDpiPreset(_) => Category::Dpi,
-                    Action::OpenApplication(_) => Category::System,
+                    Action::OpenApplication(_) | Action::ShowNamedActionsRing(_) => {
+                        Category::System
+                    }
+                    Action::GamepadButton(_) => Category::Gamepad,
                 }
             }
 
@@ -562,6 +610,17 @@ impl Action {
     pub fn is_held(&self) -> bool {
         self.held_chord().is_some()
             || self.held_modifier().is_some()
+            || self.gamepad_button().is_some()
             || matches!(self, Self::DpiShift | Self::GShift)
+    }
+
+    /// The virtual gamepad button that must remain down until the
+    /// originating press ends, or `None` for any other action.
+    #[must_use]
+    pub fn gamepad_button(&self) -> Option<GamepadButton> {
+        match self {
+            Self::GamepadButton(button) => Some(*button),
+            _ => None,
+        }
     }
 }

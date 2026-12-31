@@ -1,23 +1,29 @@
 //! Resolve captured HID++ inputs against the active per-device plan.
 
+mod notches;
 mod wheel;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU8;
 use std::time::Instant;
 
-use openlogi_core::binding::{Action, Binding, ButtonId, HeldWheel, default_binding};
+use openlogi_core::binding::{
+    Action, Binding, ButtonId, GestureDirection, HeldWheel, default_binding,
+};
 use openlogi_core::config::ThumbwheelSensitivity;
 use openlogi_core::scroll::ScrollDelta;
 use openlogi_hid::CapturedInput;
 use openlogi_hid::thumbwheel::WheelResolution;
 use tracing::debug;
 
+use self::notches::NotchCounter;
 use self::wheel::{ScrollScale, WheelAccumulators, WheelOutput, WheelRotation};
 use super::GestureOutputs;
 use crate::capture_plan::DispatchPlan;
 use crate::runtime::hook::SharedHookMaps;
-use crate::runtime::{HidppSessionId, PointerPress, PressToken};
+use crate::runtime::hook::wheel::{WheelNotches, turn_action, vertical_turn};
+use crate::runtime::{GestureHintLease, HidppSessionId, PointerPress, PressToken};
+use crate::wheel_zoom::{self, StepPace, WheelKeys, ZoomStep};
 
 /// Effective thumb-wheel configuration whose continuity is tied to one
 /// dispatch plan. A binding or sensitivity update clears accumulated state
@@ -53,30 +59,56 @@ impl WheelConfiguration {
     }
 }
 
+/// One admitted held press: its runtime token and, for a gesture source with
+/// swipes, the hint it shows until its first swipe. The hint lives inside the
+/// press, so it cannot outlast it: dropping the press (release, a newer press,
+/// the session ending) drops the lease, which ends the hint.
+struct HeldPress {
+    token: PressToken,
+    hint: Option<GestureHintLease>,
+}
+
 /// Correlates what happens during a held press — a completed HID++ gesture,
 /// or wheel movement under a wheel-hold button — with the exact physical
 /// press token admitted by the shared button runtime. The runtime remains the
 /// sole authority on whether the token is still active.
 #[derive(Default)]
 struct HeldPresses {
-    tokens: HashMap<(HidppSessionId, ButtonId), PressToken>,
+    presses: HashMap<(HidppSessionId, ButtonId), HeldPress>,
 }
 
 impl HeldPresses {
-    fn start(&mut self, session: &HidppSessionId, button: ButtonId, press: PressToken) {
-        self.tokens.insert((session.clone(), button), press);
+    fn start(
+        &mut self,
+        session: &HidppSessionId,
+        button: ButtonId,
+        token: PressToken,
+        hint: Option<GestureHintLease>,
+    ) {
+        self.presses
+            .insert((session.clone(), button), HeldPress { token, hint });
     }
 
     fn get(&self, session: &HidppSessionId, button: ButtonId) -> Option<&PressToken> {
-        self.tokens.get(&(session.clone(), button))
+        self.presses
+            .get(&(session.clone(), button))
+            .map(|press| &press.token)
+    }
+
+    /// End the press's hint and keep the press: its first swipe ran.
+    fn end_hint(&mut self, session: &HidppSessionId, button: ButtonId) {
+        if let Some(press) = self.presses.get_mut(&(session.clone(), button)) {
+            press.hint = None;
+        }
     }
 
     fn end(&mut self, session: &HidppSessionId, button: ButtonId) {
-        self.tokens.remove(&(session.clone(), button));
+        self.presses.remove(&(session.clone(), button));
     }
 
     fn cancel_session(&mut self, session: &HidppSessionId) {
-        self.tokens.retain(|(candidate, _), _| candidate != session);
+        self.presses
+            .retain(|(candidate, _), _| candidate != session);
     }
 }
 
@@ -84,10 +116,65 @@ impl HeldPresses {
 /// rather than device prevents a replacement epoch from inheriting progress or
 /// having its state removed by a stale completion from the previous epoch.
 #[derive(Default)]
-struct SessionWheels(HashMap<HidppSessionId, WheelAccumulators>);
+struct SessionWheels(HashMap<HidppSessionId, WheelProgress>);
+
+/// What one session's wheels have turned so far.
+#[derive(Default)]
+struct WheelProgress {
+    thumb: WheelAccumulators,
+    main: MainWheel,
+}
+
+/// The diverted main wheel of one session.
+#[derive(Default)]
+struct MainWheel {
+    notches: WheelNotches,
+    /// Whether it scrolled and that has not been ended since, so easing or a
+    /// momentum glide may still be running.
+    scrolled: bool,
+}
+
+/// What one turn of a diverted main wheel does.
+#[derive(Debug, PartialEq)]
+enum MainWheelTurn<'a> {
+    /// The direction is not bound: scroll.
+    Scroll,
+    /// The direction is bound: run `action` once for each of `notches`, which
+    /// is zero while a notch is still incomplete.
+    Fire {
+        action: &'a Action,
+        notches: u32,
+        /// Scrolling from an earlier turn may still run, and must end.
+        ends_scroll: bool,
+    },
+}
+
+impl MainWheel {
+    /// Take a turn of `ticks` in `button`'s direction under its `binding`.
+    fn turn<'a>(
+        &mut self,
+        binding: Option<&'a Binding>,
+        button: ButtonId,
+        ticks: f64,
+        now: Instant,
+    ) -> MainWheelTurn<'a> {
+        let Some(action) = turn_action(binding, button) else {
+            // As in the hook: a turn that scrolls ends a notch begun in the
+            // other direction.
+            self.notches.clear();
+            self.scrolled = true;
+            return MainWheelTurn::Scroll;
+        };
+        MainWheelTurn::Fire {
+            action,
+            notches: self.notches.advance(button, ticks, now),
+            ends_scroll: self.scrolled,
+        }
+    }
+}
 
 impl SessionWheels {
-    fn for_session(&mut self, session: &HidppSessionId) -> &mut WheelAccumulators {
+    fn for_session(&mut self, session: &HidppSessionId) -> &mut WheelProgress {
         self.0.entry(session.clone()).or_default()
     }
 
@@ -104,6 +191,9 @@ pub(super) struct InputDispatcher {
     wheels: SessionWheels,
     held_presses: HeldPresses,
     shift_held: HeldShift,
+    /// Main-wheel notches towards the next zoom step, per capture session.
+    zoom_notches: HashMap<HidppSessionId, NotchCounter>,
+    zoom_pace: StepPace,
 }
 
 impl InputDispatcher {
@@ -115,6 +205,8 @@ impl InputDispatcher {
             wheels: SessionWheels::default(),
             held_presses: HeldPresses::default(),
             shift_held: HeldShift::default(),
+            zoom_notches: HashMap::new(),
+            zoom_pace: StepPace::default(),
         }
     }
 
@@ -129,6 +221,7 @@ impl InputDispatcher {
         self.outputs.cancel_session(session);
         self.wheels.cancel_session(session);
         self.held_presses.cancel_session(session);
+        self.zoom_notches.remove(session);
         self.shift_held.0.remove(session);
         self.publish_shift(session);
     }
@@ -202,25 +295,26 @@ impl InputDispatcher {
         session: &HidppSessionId,
         plan: &DispatchPlan,
         input: CapturedInput,
+        arrived: Instant,
     ) {
         let key = session.device_key();
         match input {
             CapturedInput::Gesture(button, direction) => {
+                // A swipe that runs ends the hint: what it ran is what shows
+                // next.
+                self.held_presses.end_hint(session, button);
                 let Some(press) = self.held_presses.get(session, button) else {
                     debug!(key, %button, ?direction, "gesture from a canceled button lifecycle — ignored");
                     return;
                 };
-                if let Some(action) = plan
-                    .gesture_bindings
-                    .get(&button)
-                    .or_else(|| plan.side_gesture_bindings.get(&button))
-                    .and_then(|map| map.get(&direction))
+                if let Some(action) = gesture_map(plan, button).and_then(|map| map.get(&direction))
                 {
                     debug!(key, %button, ?direction, action = %action.label(), "gesture → action");
+                    let tap = plan.gesture_tap(button, direction, action);
                     if !self
                         .outputs
                         .actions
-                        .try_dispatch_while_pressed(press, action)
+                        .try_dispatch_while_pressed(press, action, tap)
                     {
                         debug!(key, %button, ?direction, "gesture press no longer active — ignored");
                     }
@@ -249,10 +343,14 @@ impl InputDispatcher {
                     .actions
                     .try_hidpp_button_down(session, button, binding, pointer);
                 if tracks_hold {
+                    // End the previous press, and its hint, before a new hint
+                    // begins.
+                    self.held_presses.end(session, button);
                     if let Some(press) = press {
-                        self.held_presses.start(session, button, press);
-                    } else {
-                        self.held_presses.end(session, button);
+                        let hint = gesture_map(plan, button)
+                            .filter(|_| is_gesture)
+                            .and_then(|gestures| self.outputs.actions.start_gesture_hold(gestures));
+                        self.held_presses.start(session, button, press, hint);
                     }
                 }
             }
@@ -273,20 +371,86 @@ impl InputDispatcher {
                 delta,
                 per_notch,
             } => self.dispatch_held_wheel(session, plan, button, delta, per_notch),
-            CapturedInput::MainWheel { delta, per_notch } => self.outputs.post_main_wheel_scroll(
-                session,
-                main_wheel_scroll(
-                    delta,
-                    per_notch,
-                    plan.invert_wheel,
-                    openlogi_inject::natural_scrolling(),
-                ),
-                plan.momentum.resolve(),
-            ),
+            CapturedInput::MainWheel { delta, per_notch } => {
+                self.dispatch_main_wheel(session, plan, delta, per_notch, arrived);
+            }
             CapturedInput::Interrupted => self.cancel_session(session),
             CapturedInput::HostModeEntered => self.outputs.actions.host_mode_entered(key),
             CapturedInput::ButtonDiverted(_) => {
                 unreachable!("the session's forwarder records diverted buttons instead")
+            }
+        }
+    }
+
+    /// A diverted main wheel's report: run an action bound to its direction
+    /// once per whole notch, or post the scroll. A bound action wins over
+    /// smooth scrolling; wheel zoom and Accessibility Zoom keep the wheel's
+    /// native zoom behavior.
+    fn dispatch_main_wheel(
+        &mut self,
+        session: &HidppSessionId,
+        plan: &DispatchPlan,
+        delta: i16,
+        per_notch: NonZeroU8,
+        arrived: Instant,
+    ) {
+        let natural = openlogi_inject::natural_scrolling();
+        let scroll = main_wheel_scroll(delta, per_notch, plan.invert_wheel, natural);
+        let zoom_engaged = wheel_zoom::engaged(plan.wheel_zoom, WheelKeys::now()).is_some();
+        if let Some((button, ticks)) = vertical_turn(scroll) {
+            let key = session.device_key();
+            let (binding, pointer) = self.binding_for(session, plan, button, false);
+            let binding =
+                binding.filter(|_| !openlogi_inject::zoom_gesture_engaged() && !zoom_engaged);
+            let turn = {
+                let wheel = &mut self.wheels.for_session(session).main;
+                match wheel.turn(binding, button, ticks, Instant::now()) {
+                    MainWheelTurn::Scroll => None,
+                    MainWheelTurn::Fire {
+                        action,
+                        notches,
+                        ends_scroll,
+                    } => Some((action.clone(), notches, ends_scroll)),
+                }
+            };
+            if let Some((action, notches, ends_scroll)) = turn {
+                let wheel = &mut self.wheels.for_session(session).main;
+                if ends_scroll && self.outputs.scroll.try_end_main_wheel_scroll(session) {
+                    wheel.scrolled = false;
+                }
+                if notches > 0 {
+                    debug!(key, ?button, action = %action.label(), notches, "main wheel → action");
+                }
+                for _ in 0..notches {
+                    self.outputs
+                        .actions
+                        .dispatch_pointer_action(&action, Some(key), pointer);
+                }
+                return;
+            }
+        }
+        // A glide still running from before the modifier went down would
+        // keep scrolling under the zoom.
+        let notches = self.zoom_notches.entry(session.clone()).or_default();
+        let Some(zoom) = wheel_zoom::engaged(plan.wheel_zoom, WheelKeys::now()) else {
+            notches.reset();
+            self.outputs
+                .post_main_wheel_scroll(session, scroll, plan.momentum.resolve());
+            return;
+        };
+        self.outputs.scroll.cancel_hidpp_session(session);
+        let notches = notches.add(delta, per_notch);
+        // The way `main_wheel_scroll` would scroll these notches.
+        let upward = (notches > 0) == (plan.invert_wheel == natural);
+        let step = ZoomStep::of_notch(zoom, upward);
+        for _ in 0..notches.unsigned_abs() {
+            if self.zoom_pace.admit(arrived) {
+                debug!(
+                    key = session.device_key(),
+                    ?step,
+                    "modifier + main wheel → zoom"
+                );
+                step.tap();
             }
         }
     }
@@ -360,7 +524,7 @@ impl InputDispatcher {
         let button = rotation.button();
         let configuration = WheelConfiguration::for_plan(plan);
         let action = configuration.action(rotation);
-        let wheels = self.wheels.for_session(session);
+        let wheels = &mut self.wheels.for_session(session).thumb;
         match wheels.advance(
             rotation,
             action,
@@ -415,6 +579,17 @@ fn main_wheel_scroll(
         -notches
     };
     ScrollDelta::wheel_ticks(0.0, upward)
+}
+
+/// The gesture map `button` dispatches through on `plan`: a HID++ gesture
+/// source's own, else a side button's in gesture mode.
+fn gesture_map(
+    plan: &DispatchPlan,
+    button: ButtonId,
+) -> Option<&BTreeMap<GestureDirection, Action>> {
+    plan.gesture_bindings
+        .get(&button)
+        .or_else(|| plan.side_gesture_bindings.get(&button))
 }
 
 /// G-Shift buttons held per session; the layer stays on until all are released.

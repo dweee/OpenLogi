@@ -34,7 +34,7 @@ use super::AppView;
 use super::status::{loading_body, notice_body};
 use super::widgets::{
     Connectivity, add_device_button, bar_action, connection_summary, connectivity_dot, flow_button,
-    kind_label, receiver_slot_label, settings_button, top_bar,
+    kind_label, macros_button, receiver_slot_label, settings_button, top_bar,
 };
 use crate::features::lighting::visual as light_visual;
 use crate::services::assets::GlowGeometry;
@@ -86,6 +86,7 @@ pub(super) fn home_header(cx: &mut Context<AppView>) -> impl IntoElement {
                 .gap_3()
                 .child(views::device_view_switcher(current_mode, view))
                 .child(flow_button())
+                .child(macros_button())
                 .child(settings_button())
                 .child(add_device_button("header-add-device")),
         )
@@ -623,17 +624,19 @@ fn device_image(
     }
     // Cameras carry no depot asset, so give them a recognisable glyph on their
     // gallery card instead of the generic chip fallback.
-    let icon = if matches!(record.kind, DeviceKind::Camera) {
-        IconName::Eye
+    let icon = if record.virtual_gamepad_of().is_some() {
+        Icon::empty().path(crate::features::gamepad::GAMEPAD_ICON)
+    } else if matches!(record.kind, DeviceKind::Camera) {
+        Icon::new(IconName::Eye)
     } else {
-        IconName::Cpu
+        Icon::new(IconName::Cpu)
     };
     div()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(icon).size_8().text_color(pal.text_muted))
+        .child(icon.size_8().text_color(pal.text_muted))
         .into_any_element()
 }
 

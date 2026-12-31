@@ -24,8 +24,11 @@ same inventory in the GUI.
 ```sh
 openlogi list                 # paired devices: slot, codename, kind, online, battery
 openlogi assets sync          # pre-fetch device renders from the fastest available mirror
-openlogi diag features        # dump every HID++ feature the active device reports
-openlogi diag controls        # dump reprogrammable controls and capability flags
+openlogi firmware check       # installed firmware entities and advertised DFU interfaces
+openlogi diag features        # dump HID++ features and firmware entities for all online devices
+openlogi diag features --device G604  # dump only one matching online device
+openlogi diag controls        # dump reprogrammable controls, their current reporting, and capability flags
+openlogi diag controls --reset # land every control back on native reporting (quit the agent first)
 openlogi diag hidpp --feature 0x1b05 --call 0   # call one HID++ 2.0 feature function with raw parameters
 openlogi diag mouse-buttons   # print the 0x8110 slot each G-series mouse button sends
 openlogi diag zones --device G515   # light each 0x8081 keyboard zone alone and record its key
@@ -40,15 +43,33 @@ openlogi diag host-switch --device "MX Master 3S" --host 1   # move a device to 
 Running `openlogi` with no subcommand defaults to `list`. Set
 `OPENLOGI_LOG=debug` for verbose tracing in the CLI, GUI, or agent.
 
+`openlogi diag features` lists HID++ 2.0 features and firmware entities.
+HID++ 1.0 devices have no feature table. Use `--device NAME` to limit the
+detailed reads to one device. OpenLogi still enumerates the connected devices.
+A name can be a case-insensitive substring. A unique exact match takes priority.
+
+If several devices match or share the same route, the command stops.
+If OpenLogi cannot read a receiver ID, retry the command. If the problem
+persists, reconnect the receiver and check `openlogi list`.
+
 `openlogi diag pointer-speed` temporarily changes the selected device's pointer scaling. The command attempts to restore and verify the original scaling even when the test write fails. `--device NAME` selects a device; `--target RAW` sets the temporary 8.8 fixed-point value (`256` is 1×). By default, the command halves the current value, or doubles it when the raw value is `1`. Firmware may accept extreme values without clipping. A restoration error means the original speed could not be confirmed.
 
-`openlogi diag mouse-buttons` starts the HID++ `0x8110` button spy of a G-series mouse and prints the held slots on every press and release, with the G number G HUB shows for each slot. This is the slot order a new model's button layout needs. In onboard mode the active profile drives the buttons, and a button it leaves unbound may report nothing, so the command puts a mouse with `0x8100` in host mode for the watch, where every slot reports and each slot sends the HID button the printed mapping gives it (`0` sends nothing). It listens for `--duration SECS` (default 60), then stops the spy and restores onboard mode. Ctrl-C skips the restore; switch the mouse off and on to leave host mode. The command refuses to run while the OpenLogi agent runs, because the agent arms host mode itself. It also refuses a mouse already in host mode, or one whose mode it cannot read, because G HUB or another program owns the spy then. A mouse left in host mode by an interrupted watch, or by a program that quit without restoring it, leaves host mode only when it is switched off and on.
+`openlogi diag mouse-buttons` starts the HID++ `0x8110` button spy of a G-series mouse and prints the held slots on every press and release, with the G number G HUB shows for each slot. This is the slot order a new model's button layout needs. In onboard mode the active profile drives the buttons, and a button it leaves unbound may report nothing, so the command puts a mouse with `0x8100` in host mode for the watch, where every slot reports and each slot sends the HID button the printed mapping gives it (`0` sends nothing). It listens for `--duration SECS` (default 60), then stops the spy and restores onboard mode. Ctrl-C skips the restore; switch the mouse off and on to leave host mode. The command refuses to run while the OpenLogi agent runs, and keeps the agent from starting until it exits, because the agent arms host mode itself. It also refuses a mouse already in host mode, or one whose mode it cannot read, because G HUB or another program owns the spy then. A mouse left in host mode by an interrupted watch, or by a program that quit without restoring it, leaves host mode only when it is switched off and on.
 
 `openlogi diag hidpp` calls one HID++ 2.0 feature of a device, by feature id, and prints what each call answers: the 16-byte response, or the error the feature returned. `--call "FN HEX"` gives the function number (0–15) and up to sixteen hex parameter bytes, missing bytes zero; repeat it for several calls, sent in order over one connection. A call that gets no answer stops the rest, after the answers before it are printed. Without `--call`, calls are asked for one per line until `:q`. `--device NAME` selects a device; otherwise the first online device that offers the feature is used. The command does not know what a function does, and a call can change the device as easily as read it, so it is for learning undocumented features. It refuses to run while the OpenLogi agent runs, and keeps the agent from starting until it exits.
 
-`openlogi diag zones` lights each HID++ `0x8081` zone of a keyboard alone, in zone-id order, and asks which key lit. Type the key and press Enter; Enter alone records that nothing visible lit, `:b` goes back one zone, and `:q` or the end of input stops; any other answer, a single `q` or `<` included, is a key label. The answers go to `--output FILE` (default `zones.tsv`) as tab-separated zone ids and keys, saved after every answer; a destination that cannot be written stops the walk at the first answer. `--color RRGGBB` sets the lit colour (default white). With an `0x8071` effect engine the walk takes software control of the lighting and hands it back at the end, so the keyboard returns to its own effect. Ctrl-C skips the hand-back; switch the keyboard off and on, or reconnect it, to return it to its own effect, or stop with `:q` instead. The command refuses to run while the OpenLogi agent runs.
+`openlogi diag zones` lights each HID++ `0x8081` zone of a keyboard alone, in zone-id order, and asks which key lit. Type the key and press Enter; Enter alone records that nothing visible lit, `:b` goes back one zone, and `:q` or the end of input stops; any other answer, a single `q` or `<` included, is a key label. The answers go to `--output FILE` (default `zones.tsv`) as tab-separated zone ids and keys, saved after every answer; a destination that cannot be written stops the walk at the first answer. `--color RRGGBB` sets the lit colour (default white). With an `0x8071` effect engine the walk takes software control of the lighting and hands it back at the end, so the keyboard returns to its own effect. Ctrl-C skips the hand-back; switch the keyboard off and on, or reconnect it, to return it to its own effect, or stop with `:q` instead. The command refuses to run while the OpenLogi agent runs, and keeps the agent from starting until it exits.
 
 `openlogi diag host-switch` asks the running agent to move one device to another Easy-Switch channel through HID++ `0x1814`. `--host` is zero-based, so `--host 1` is channel 2. `--device NAME` must match exactly one online device; a unique exact name wins over longer matches. The agent refuses a channel the device does not have and a channel the device reports as unpaired, before anything is written. Success means the agent sent the switch. It does not confirm that the device arrived, because the device then leaves this computer's radio link.
+
+A pointer or button that stays dead after OpenLogi was killed or uninstalled
+(the device keeps its HID++ diversion bits in RAM, across hosts) is recovered
+by `openlogi diag controls --reset`: it prints which controls were still
+diverted, releases them, and reads the table back. It refuses to run while the
+OpenLogi agent runs, and keeps the agent from starting until it exits. A
+running agent heals the same state itself when it next arms a mouse; on a
+keyboard, only the reset does. On Linux the reset leaves the diversion that the
+kernel itself puts on the Bluetooth Signature M650's Back and Forward.
 
 ## Keyboard backlight
 
@@ -127,14 +148,70 @@ openlogi api report-rate --device "$DEVICE_ID"
 openlogi api report-rate --device "$DEVICE_ID" --set 1000 --save
 openlogi api easy-switch --device "$DEVICE_ID"
 openlogi api easy-switch --device "$DEVICE_ID" --channel 2 --name "Work laptop"
+openlogi haptic --device "$DEVICE_ID" play confirm
 ```
 
 Run `openlogi api reload` after editing `config.toml` outside OpenLogi to ask
 the running agent to load the file again. The command takes no device ID and
 does not write the file. Use it without `--save`.
 
+### Haptic notifications
+
+With the agent running and one online device reporting haptic feedback
+(HID++ `0x19b0`, such as the MX Master 4), use one pulse for completion and
+two for a request that needs attention.
+
+```sh
+openlogi api haptic --count 1
+openlogi api haptic --count 2
+```
+
+The agent leaves the device's haptic settings alone. A double starts its
+265 ms pause after the first acknowledgement. The agent releases the
+transport during that pause. A busy Actions Ring, concurrent notification
+or ambiguous device selection can prevent the notification. Check the
+JSON result before assuming both requests were acknowledged. A timeout
+can happen after a pulse has played, so avoid automatic retries.
+
+For [Codex hooks](https://learn.chatgpt.com/docs/hooks), merge these entries
+into your user `hooks.json` and review them with `/hooks`. Use a trusted
+absolute path to the CLI if it is outside the hook's search path.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [
+        { "type": "command", "command": "openlogi api haptic --codex-hook", "async": true, "timeout": 5 }
+      ] }
+    ],
+    "PermissionRequest": [
+      { "hooks": [
+        { "type": "command", "command": "openlogi api haptic --codex-hook", "async": true, "timeout": 5 }
+      ] }
+    ]
+  }
+}
+```
+
+In hook mode a top-level `Stop` requests one pulse. Continued stops,
+subagent events and malformed input are ignored. A `PermissionRequest`
+can also arrive before automatic review. To avoid a false alert, the CLI
+only requests two pulses when the current turn names `user` as its
+`approvals_reviewer`.
+
+For permission events only, the CLI checks the latest `turn_context` in
+the matching local session file under `$CODEX_HOME/sessions` (default
+`~/.codex/sessions`). It reads backwards once, up to 8 MiB. No transcript
+content is stored or sent to the agent. Only the pulse pattern crosses IPC.
+Codex's transcript format can change. Missing or unrecognized context stays
+silent, as does a turn configured for automatic review even if it later
+asks a person. The hook returns `{}` even when feedback is unavailable,
+leaving approval and continuation to Codex.
+
 ### Output and compatibility
 
+Except for the hook response above, the API uses the following JSON envelope.
 After arguments parse, stdout contains exactly one JSON object and a newline.
 Success exits with status **0**; runtime failure exits with status **1**:
 
@@ -159,11 +236,13 @@ stdout cannot provide a JSON envelope.
 | `status` | `agent_version`, `inventory`, `accessibility_granted`, `input_monitoring_granted`, `hook_installed`, `hid_open_failures`, `launch_at_login` |
 | `devices` | `inventory`, `devices`: array of `id`, `name`, `kind`, `online`, `battery`, `capabilities`, `light_capabilities` |
 | `reload` | `reloaded` (true when the agent acknowledges the reload) |
+| `haptic --count` | `count` and `acknowledged` (1 or 2) |
 | `dpi` | `device`, `persistence`, `current` (integer), `supported` (array of integers) |
 | `smartshift` | `device`, `persistence`, `mode` (`free` or `ratchet`), `auto_disengage` (integer), `tunable_torque` (1–100, percent of the wheel's maximum force, or null) |
 | `fn-lock` | `device`, `persistence`, `fn_lock`, `default_fn_lock` (boolean, or null when the keyboard reports no firmware default) |
 | `os-layout` | `device`, `persistence`, `keep_os_layout` (boolean) |
 | `report-rate` | `device`, `persistence`, `current` (integer, hertz), `supported` (array of integers in hertz, for the current connection) |
+| `haptic` | `device`, `waveform` (`tick` or `confirm`) |
 | `easy-switch` | `device`, `persistence`, `current_channel` (integer from 1, or null), `can_rename` (boolean), `channels`: array of `channel` (integer from 1), `paired` (boolean), `connection` (`unknown`, `unifying`, `usb`, `bluetooth`, or `bolt`), `name` (string or null), `name_max_len` (integer, UTF-8 bytes), `os` (string such as `macOS 15.2`, or null) |
 
 `inventory` is `scanning`, `ready`, or `unavailable`. Only `ready` with an empty
@@ -190,6 +269,12 @@ Not every readable setting has an inventory flag; a setting read can return
 `unsupported_feature`. Standalone lights are listed with their light capability
 descriptor and null battery. Cameras are not part of this agent inventory API.
 The response excludes pairing passkeys, application history, and model serials.
+
+`api haptic` notifies the sole online haptic device and saves nothing. A
+device without measured haptic feedback, more than one online haptic device,
+or a busy ring/notification returns the matching `device_unavailable`,
+`ambiguous_device`, or `device_busy` error. To target a specific device and
+waveform, use `openlogi haptic play`, described below.
 
 ### Immediate control and saved preferences
 
@@ -280,6 +365,123 @@ Stable error codes: `agent_unavailable`, `handshake_failed`, `version_mismatch`,
 `config_error`, `config_conflict`, `config_busy`, `config_save_failed`,
 `config_reload_failed`, and `config_reload_unknown`. A protocol mismatch requires matching
 OpenLogi CLI and agent builds; it never triggers direct-hardware fallback.
+
+## G604 onboard profiles
+
+`openlogi diag onboard --device G604` lists the active bank and enabled
+profiles. Add `--profile 1` through `--profile 5` to inspect a user profile.
+Without edit flags these commands only read the device.
+
+Use `--profile 257` to inspect the first factory profile if advertised.
+Some G604 ROM images return `0xffff` in the checksum field. OpenLogi labels
+these as unverified and requires two identical reads and valid profile
+fields before displaying them. They cannot be edited. User profiles,
+directory sectors and rollback backups still require valid checksums.
+
+### G604 button assignments
+
+Use `--bind` once per button and layer. This example previews G4 as the
+G-Shift trigger, G7 as Copy, and G-Shift + G7 as Paste on Linux or Windows.
+
+```sh
+openlogi diag onboard --device G604 --profile 2 --dry-run \
+  --bind G4=g-shift --bind G7=Ctrl+C --bind shift:G7=Ctrl+V
+```
+
+The preview reads the current profile and shows the proposed result. It
+doesn't test write access or battery readiness. Omitting `--dry-run` writes
+the profile to the mouse with readback verification. A hardware shortcut
+sends the same keys on every computer. Use `Super` or `Cmd` for the USB
+logo key (Command on macOS), and `Ctrl` for Control.
+
+- Choose G3 through G13 in a user profile (1 through 5). OpenLogi requires
+  the G604 model ID and protects G1, G2 and the last left and right click.
+- Use a shortcut or `middle`, `back`, `forward`, `play-pause`, `dpi-shift`,
+  `dpi-up`, `dpi-down`, `cycle-dpi`, `cycle-profile`, `battery` or `disabled`.
+  Use `stock` to reset just that button on that layer to the G604 default.
+- Assign `g-shift` on the primary layer before or alongside shifted actions.
+  The trigger itself cannot have a shifted assignment.
+
+Some profiles store shifted actions without a G-Shift button, often as a copy
+of the primary layer. Those actions are dormant. Primary edits keep them
+unchanged, and OpenLogi never clears one unless you ask. If the button you
+choose as the trigger has a stored shifted action, the example above is
+refused. This preview clears that action in the same command.
+
+```sh
+openlogi diag onboard --device G604 --profile 2 --dry-run \
+  --bind G4=g-shift --bind shift:G4=disabled \
+  --bind G7=Ctrl+C --bind shift:G7=Ctrl+V
+```
+
+Adding a trigger activates every other stored shifted action, so check the
+`G-Shift buttons` list in the preview first. The last trigger can be removed
+only when no shifted actions remain. G1 and G2 are protected on both layers,
+so if either has a shifted action, you can move the trigger to another button
+but not remove it.
+
+## Firmware inventory
+
+Run `openlogi firmware check` with the devices awake. It reads firmware
+entities and lists the DFU interfaces that each device advertises. A listed
+interface alone does not establish that an image is compatible or available.
+
+On Linux, `openlogi firmware check --fwupd` also reports the devices and
+receivers detected by the local fwupd HID++ plugin and any updates in its
+cached catalog. It requires `fwupdmgr` on PATH. The two inventories can
+differ. An empty result does not establish that the installed firmware is
+current. Neither command refreshes metadata, downloads an image, enters
+the bootloader or writes firmware.
+
+## Wheel adjustment in the Actions Ring
+
+Point at a volume or mute item and turn the wheel to adjust volume without
+closing the ring. Over a tab or track item, scroll up for previous and down
+for next. Vertical and horizontal scrolling items also work as dials.
+Releasing a held trigger after an adjustment closes the ring without
+running the item again. Move to another item to choose it normally.
+
+## Haptic feedback
+
+`openlogi haptic play` buzzes a mouse with HID++ haptic feedback (`0x19b0`),
+such as the MX Master 4, through the running agent, so a script or another
+app can confirm something on the hand. Like `backlight`, it needs a running,
+protocol-compatible agent in the same `OPENLOGI_PROFILE` and never opens HID
+directly.
+
+```sh
+openlogi haptic play                          # a light tick
+openlogi haptic play confirm                  # a firmer confirmation pulse
+openlogi haptic --device "MX Master 4" play tick
+```
+
+`tick` is the pulse the Actions Ring plays when it highlights another slot,
+and `confirm` the one it plays when an action runs. `--device NAME` selects as
+`backlight` does; without it the command picks the one online device with
+measured haptic feedback. Success prints one line and exits zero once the
+device played the pulse.
+
+Plays go through the agent's Actions Ring haptic worker. While another buzz
+is playing, only the newest waiting play survives; one replaced before it
+reached the device fails with "a newer haptic replaced this one". Plays that
+follow each other within 2 seconds share one haptic session, so after the
+first, each costs a single round-trip to the device. If the device's haptic
+engine was turned off, for example in Logi Options+, the first play of such a
+burst turns it on and the agent turns it back off 2 seconds after the last
+one. A device that does not advertise the waveform, or that reports it cannot
+play right now, fails before anything is sent.
+
+### Direct haptic diagnostics
+
+Run `openlogi diag haptics --device "MX Master 4"` to read firmware status,
+intensity, power saving and the supported waveform IDs. This command opens
+the device directly. Use it with the agent stopped if the HID channel is busy.
+
+Add `--play 27` to preview WhisperCollision if the mouse advertises it.
+Preview leaves settings alone and requires an enabled, ready haptic engine.
+Use `--preset medium` separately to change intensity. The MX Master 4
+presets are subtle (25%), low (45%), medium (60%) and high (100%). The
+command checks the result and preserves the enable and power-saving flags.
 
 ## Asset synchronization
 

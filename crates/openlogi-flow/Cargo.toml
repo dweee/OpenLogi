@@ -12,17 +12,23 @@ publish = false
 
 [dependencies]
 buffa = { workspace = true }
+flate2 = "1.1"
+hex = "0.4"
 hkdf = { workspace = true }
 mdns-sd = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
+ring = "0.17"
 rustls = { workspace = true }
 sha2 = { workspace = true }
 socket2 = "0.6"
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net"] }
+tracing = { workspace = true }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 x509-parser = { workspace = true }
+zeroize = "1.8"
 
 [build-dependencies]
 buffa-build = "0.9"

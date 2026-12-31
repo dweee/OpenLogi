@@ -459,6 +459,7 @@ fn agent_loaded(revision: ConfigRevision) -> AgentSnapshot {
             hid_open_failures: false,
             secure_input: openlogi_ipc::SecureInput::Off,
             virtual_keyboard: openlogi_ipc::VirtualKeyboardStatus::Unsupported,
+            virtual_gamepads: Vec::new(),
         },
         inventory: Vec::new(),
         standalone: Vec::new(),
@@ -598,4 +599,55 @@ fn adopting_another_writers_save_keeps_a_dpi_the_mouse_has_not_answered() {
     let saved = Config::load_from_path(&path).unwrap();
     assert_eq!(saved.dpi(KNOWN_MOUSE_KEY), Some(requested));
     assert!(saved.invert_scroll(KNOWN_MOUSE_KEY));
+}
+
+#[test]
+fn the_gesture_hint_and_its_delay_persist_and_reload_only_when_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(openlogi_core::paths::CONFIG_FILE);
+    let (config, file) = ConfigFile::load_from_path(&path).unwrap();
+    let resolver = AssetResolver::new();
+    let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(Sources {
+        persistence: ConfigPersistence::UserFile(file),
+        ..Sources::in_memory(config, &resolver, commands)
+    });
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(crate::services::ipc::Command::LoadConfig(_))
+    ));
+    assert!(
+        state.app_settings().gesture_hint,
+        "the hint is on by default"
+    );
+    let reloaded = |receiver: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
+        matches!(
+            receiver.try_recv(),
+            Ok(crate::services::ipc::Command::ReloadConfig(_))
+        )
+    };
+
+    assert_eq!(
+        state.commit_gesture_hint(false),
+        [StateEvent::SettingsChanged]
+    );
+    assert!(reloaded(&mut receiver), "a save reloads the agent");
+    let _ = state.commit_gesture_hint(false);
+    assert!(
+        receiver.try_recv().is_err(),
+        "an unchanged setting must not reload"
+    );
+
+    let delay = openlogi_core::config::GestureHintDelay::try_new(350).unwrap();
+    assert_eq!(
+        state.commit_gesture_hint_delay(delay),
+        [StateEvent::SettingsChanged]
+    );
+    assert!(reloaded(&mut receiver));
+    let _ = state.commit_gesture_hint_delay(delay);
+    assert!(receiver.try_recv().is_err());
+
+    let saved = Config::load_from_path(&path).unwrap().app_settings;
+    assert!(!saved.gesture_hint);
+    assert_eq!(saved.gesture_hint_delay, delay);
 }

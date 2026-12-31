@@ -6,7 +6,9 @@ use gpui::{
 use tracing::warn;
 
 use crate::notice::{bottom_centre, notice_window_options};
-use crate::ring::{Placement, clamp_window_origin, ring_window_options};
+use crate::ring::{
+    Geometry, Placement, clamp_window_origin, label_margin_bounds, ring_window_options,
+};
 
 /// Captured placement for one invocation, before its windows are opened.
 pub(crate) struct RingPlacement {
@@ -20,8 +22,8 @@ impl RingPlacement {
         clippy::unnecessary_wraps,
         reason = "the Windows placement capture is fallible"
     )]
-    /// Where to open a ring whose window is `edge` across.
-    pub(crate) fn capture(cx: &mut gpui::App, edge: Pixels) -> anyhow::Result<Self> {
+    /// Where to open a ring drawn at `geometry`.
+    pub(crate) fn capture(cx: &mut gpui::App, geometry: Geometry) -> anyhow::Result<Self> {
         if on_wayland() {
             let displays = cx.displays();
             if !displays.is_empty() {
@@ -53,7 +55,7 @@ impl RingPlacement {
             }
             warn!("no displays reported; falling back to a positioned Actions Ring window");
         }
-        let positioned = positioned_window(cx, edge);
+        let positioned = positioned_window(cx, geometry);
         Ok(Self {
             alternatives: vec![vec![(positioned.options, Placement::Window)]],
             #[cfg(target_os = "macos")]
@@ -127,6 +129,90 @@ impl NoticePlacement {
     pub(crate) fn show(self, _window: &mut gpui::Window) -> anyhow::Result<()> {
         super::configure_windows();
         Ok(())
+    }
+}
+
+/// How far a window placed at the pointer sits from the cursor's hotspot.
+const POINTER_GAP: f32 = 24.0;
+
+/// Captured placement for a small window that sits at the pointer, before it
+/// opens.
+pub(crate) struct PointerPlacement {
+    attempts: Vec<WindowOptions>,
+}
+
+impl PointerPlacement {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the Windows placement capture is fallible"
+    )]
+    pub(crate) fn capture(
+        cx: &mut gpui::App,
+        size: Size<Pixels>,
+        anchor: super::PointerAnchor,
+        base: WindowOptions,
+    ) -> anyhow::Result<Self> {
+        let attempts = if on_wayland() {
+            // Wayland lets no client place its own window: the indicator
+            // takes the same screen-edge surface as the other indicators.
+            let plain = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(Point::default(), size))),
+                ..base
+            };
+            super::IndicatorBackend::current().windows(plain)
+        } else {
+            vec![positioned_at_pointer(cx, size, anchor, base)]
+        };
+        Ok(Self { attempts })
+    }
+
+    /// Window options to try in order; the first that opens is the window.
+    pub(crate) fn openings(&mut self) -> Vec<WindowOptions> {
+        std::mem::take(&mut self.attempts)
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "the Windows implementation consumes the captured geometry and can fail"
+    )]
+    pub(crate) fn show(self, window: &mut gpui::Window) -> anyhow::Result<()> {
+        super::configure_windows();
+        super::let_pointer_through(window);
+        Ok(())
+    }
+}
+
+/// `size` placed at the cursor as `anchor` says, kept on the cursor's
+/// display.
+fn positioned_at_pointer(
+    cx: &gpui::App,
+    size: Size<Pixels>,
+    anchor: super::PointerAnchor,
+    base: WindowOptions,
+) -> WindowOptions {
+    let screen = cursor_screen(cx);
+    let area = screen.usable.or(screen.bounds);
+    let origin = screen.cursor.map_or_else(
+        || area.map_or_else(Point::default, |area| bottom_centre(area, size)),
+        |cursor| {
+            let gap = px(POINTER_GAP);
+            let above = cursor.y - gap - size.height;
+            let top = match (anchor, area) {
+                (super::PointerAnchor::Centred, _) => cursor.y - size.height / 2.0,
+                (super::PointerAnchor::Above, Some(area)) if above < area.origin.y => {
+                    cursor.y + gap
+                }
+                (super::PointerAnchor::Above, _) => above,
+            };
+            let desired = point(cursor.x - size.width / 2.0, top);
+            area.map_or(desired, |area| clamp_window_origin(desired, size, area))
+        },
+    );
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size))),
+        display_id: screen.display_id,
+        ..base
     }
 }
 
@@ -251,19 +337,23 @@ struct PositionedRing {
     cocoa_frame: Option<CocoaRect>,
 }
 
-fn positioned_window(cx: &gpui::App, edge: Pixels) -> PositionedRing {
-    ring_on(&cursor_screen(cx), edge)
+fn positioned_window(cx: &gpui::App, geometry: Geometry) -> PositionedRing {
+    ring_on(&cursor_screen(cx), geometry)
 }
 
-fn ring_on(screen: &CursorScreen, edge: Pixels) -> PositionedRing {
-    let size = Size::new(edge, edge);
+fn ring_on(screen: &CursorScreen, geometry: Geometry) -> PositionedRing {
+    let size = Size::new(px(geometry.window), px(geometry.window));
     let center = screen
         .cursor
         .or_else(|| screen.bounds.map(|bounds| bounds.center()))
         .unwrap_or_default();
     let desired_origin = point(center.x - size.width / 2.0, center.y - size.height / 2.0);
     let origin = screen.bounds.map_or(desired_origin, |display_bounds| {
-        clamp_window_origin(desired_origin, size, display_bounds)
+        clamp_window_origin(
+            desired_origin,
+            size,
+            label_margin_bounds(display_bounds, geometry.label_margin()),
+        )
     });
     let local_bounds = Bounds::new(origin, size);
     #[cfg(target_os = "macos")]
@@ -379,7 +469,6 @@ fn covering_window_options(display: &dyn PlatformDisplay) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Maximized(display.bounds())),
         display_id: Some(display.id()),
-        window_decorations: Some(gpui::WindowDecorations::Client),
         ..ring_window_options()
     }
 }
@@ -472,8 +561,8 @@ mod tests {
     #[test]
     fn an_x11_ring_opens_under_the_pointer_on_a_scaled_screen() {
         // #2833: at 200% the 3840x2160 root is a 1920x1080 GPUI display. The
-        // pointer at root (1920, 1080) is GPUI's (960, 540), so a 200 px ring
-        // opens at (860, 440). Unscaled, it clamps to the corner (1720, 880).
+        // pointer at root (1920, 1080) is GPUI's (960, 540), so a 360 px medium
+        // ring opens at (780, 360). Unscaled, it clamps toward the lower-right.
         let display = (
             DisplayId::from(1),
             Bounds::new(Point::default(), Size::new(px(1920.0), px(1080.0))),
@@ -488,15 +577,23 @@ mod tests {
             vec![display],
             Some(display),
         );
-        let ring = ring_on(&screen, px(200.0));
+        let ring = ring_on(
+            &screen,
+            Geometry::of(openlogi_core::binding::ActionRingSize::Medium),
+        );
         assert_eq!(
             ring.options.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
-                point(px(860.0), px(440.0)),
-                Size::new(px(200.0), px(200.0)),
+                point(px(780.0), px(360.0)),
+                Size::new(px(360.0), px(360.0)),
             )))
         );
         assert_eq!(ring.options.display_id, Some(DisplayId::from(1)));
+        assert_eq!(
+            ring.options.window_decorations,
+            Some(gpui::WindowDecorations::Client),
+            "ring fallback windows must never request server-side frames"
+        );
     }
 
     #[cfg(target_os = "linux")]

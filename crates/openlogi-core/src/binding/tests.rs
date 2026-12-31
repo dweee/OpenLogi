@@ -61,7 +61,7 @@ fn hold_shortcut_has_distinct_lifecycle_semantics() {
     assert_eq!(held.category(), Category::Editing);
     assert_eq!(held.held_chord(), Some((&combo, HeldKeys::WholeChord)));
     assert_matches!(held.effect(), Effect::HeldKey(actual) if actual == &combo);
-    assert_eq!(Action::CustomShortcut(combo).held_chord(), None);
+    assert_eq!(Action::CustomShortcut(combo.into()).held_chord(), None);
 }
 
 /// The switcher case the other two shortcut actions cannot express: the
@@ -403,6 +403,10 @@ fn persisted_name(action: Action) -> String {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive list of persisted Action variants"
+)]
 fn persisted_action_variant_names_are_stable() {
     let mut actions = Action::catalog();
     actions.extend([
@@ -430,6 +434,8 @@ fn persisted_action_variant_names_are_stable() {
                 .unwrap_or_else(|error| panic!("valid shortcut failed: {error}")),
         ),
         Action::HoldModifier("Ctrl".parse().expect("valid modifier")),
+        Action::GamepadButton(GamepadButton::A),
+        Action::Macro("tap A".parse().expect("valid macro")),
     ]);
     let mut actual: Vec<String> = actions.into_iter().map(persisted_name).collect();
     actual.sort();
@@ -448,6 +454,7 @@ fn persisted_action_variant_names_are_stable() {
         "EasySwitchChannel2",
         "EasySwitchChannel3",
         "Find",
+        "GamepadButton",
         "HorizontalScrollLeft",
         "HorizontalScrollRight",
         "HoldModifier",
@@ -455,6 +462,7 @@ fn persisted_action_variant_names_are_stable() {
         "LaunchpadShow",
         "LeftClick",
         "LockScreen",
+        "Macro",
         "MiddleClick",
         "MissionControl",
         "MouseBack",
@@ -536,6 +544,44 @@ fn hold_modifier_round_trips_and_labels_and_categorises() {
     assert!(chord.held_modifier().is_none());
     assert!(chord.is_held());
     assert!(!Action::Copy.is_held());
+}
+
+/// The config spells each button by its variant name, and the variant order
+/// is both [`GamepadButton::ALL`] and the W3C standard-mapping index.
+#[test]
+fn gamepad_button_round_trips_and_lasts_as_long_as_its_press() {
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Wrapper {
+        binding: Action,
+    }
+
+    let wrapper = Wrapper {
+        binding: Action::GamepadButton(GamepadButton::RightBumper),
+    };
+    let encoded = toml::to_string(&wrapper).expect("action serializes");
+    assert!(
+        encoded.contains("GamepadButton = \"RightBumper\""),
+        "unexpected encoding: {encoded}"
+    );
+    assert_eq!(toml::from_str::<Wrapper>(&encoded), Ok(wrapper));
+
+    let action = Action::GamepadButton(GamepadButton::A);
+    assert_eq!(action.label(), "Gamepad A");
+    assert_eq!(action.category(), Category::Gamepad);
+    assert!(action.translation_key().is_none());
+    assert_eq!(action.effect(), Effect::AgentSide);
+    assert_eq!(action.gamepad_button(), Some(GamepadButton::A));
+    assert!(action.is_held());
+    assert!(Action::Copy.gamepad_button().is_none());
+}
+
+#[test]
+fn gamepad_buttons_follow_the_standard_mapping_order() {
+    assert_eq!(GamepadButton::ALL.len(), 16);
+    for (index, button) in GamepadButton::ALL.iter().enumerate() {
+        assert_eq!(button.index(), index);
+    }
+    assert_eq!(GamepadButton::DpadRight.index(), 15);
 }
 
 #[test]
@@ -749,7 +795,7 @@ fn power_user_and_device_side_actions_lower_to_the_expected_bucket() {
     let combo: KeyCombo = "Cmd+P"
         .parse()
         .unwrap_or_else(|error| panic!("valid shortcut failed: {error}"));
-    let custom_shortcut = Action::CustomShortcut(combo);
+    let custom_shortcut = Action::CustomShortcut(combo.into());
     assert_matches!(custom_shortcut.effect(), Effect::Key(_));
 
     let hold_shortcut = Action::HoldShortcut(
@@ -1040,4 +1086,46 @@ fn a_key_shows_its_press_action_or_nothing_when_unbound() {
     for (binding, shown) in cases {
         assert_eq!(binding.key_action(), shown, "{binding:?}");
     }
+}
+
+/// A macro is stored as its text under the `Macro` key, and a binding to it
+/// is a one-shot script the sequencer plays.
+#[test]
+fn macro_round_trips_and_labels_and_classifies() {
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Wrapper {
+        binding: Action,
+    }
+
+    let source = "# Reload\ntap 4\nwait 100\ntap Up x4";
+    let key_macro: KeyMacro = source.parse().expect("valid macro");
+    let wrapper = Wrapper {
+        binding: Action::Macro(key_macro.clone()),
+    };
+    let encoded = toml::to_string(&wrapper).expect("action serializes");
+    assert!(
+        encoded.contains("Macro = "),
+        "unexpected encoding: {encoded}"
+    );
+    assert_eq!(
+        toml::from_str::<Wrapper>(&encoded).expect("action deserializes"),
+        wrapper
+    );
+    // A hand-edited config can use a multi-line string.
+    let by_hand = "[binding]\nMacro = \"\"\"\n# Reload\ntap 4\nwait 100\ntap Up x4\"\"\"\n";
+    assert_eq!(
+        toml::from_str::<Wrapper>(by_hand).expect("multi-line macro deserializes"),
+        wrapper
+    );
+    toml::from_str::<Wrapper>("binding = { Macro = \"hop A\" }")
+        .expect_err("an invalid macro must not load");
+
+    assert_eq!(wrapper.binding.label(), "Macro: Reload");
+    assert_eq!(wrapper.binding.translation_key(), None);
+    assert!(!wrapper.binding.is_held());
+    assert!(!Action::catalog().contains(&wrapper.binding));
+    assert_eq!(
+        wrapper.binding.effect(),
+        Effect::Script(Script::Macro(&key_macro))
+    );
 }

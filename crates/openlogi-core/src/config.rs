@@ -19,15 +19,18 @@ mod edit;
 mod file;
 mod flow;
 mod function_key;
+mod gamepad;
 mod gestures;
 mod identity;
 mod key_trigger;
+mod macros;
 mod migrate;
 mod per_app;
 mod per_device;
 mod revision;
 mod settings;
 mod wheel_hold;
+mod wheel_zoom;
 
 // Stacked, not `all(test, …)`: clippy reads the combined form as a test
 // outside a test module and withdraws the `unwrap`/`expect` exemption.
@@ -35,7 +38,9 @@ mod wheel_hold;
 #[cfg(feature = "fs")]
 mod tests;
 
-pub use device::{DeviceConfig, DeviceIdentity, DisableKey, LinkConfig, LinkOverrides};
+pub use device::{
+    DeviceConfig, DeviceIdentity, DisableKey, GestureHaptics, LinkConfig, LinkOverrides,
+};
 #[cfg(feature = "fs")]
 pub use edit::{ConfigEdit, DeviceEdit, DeviceEditError, DeviceSetting};
 #[cfg(all(test, feature = "fs", unix))]
@@ -49,25 +54,51 @@ pub use flow::{
     FlowPeer, FlowPeerName, FlowPublicKey, SELF_CHANNEL,
 };
 pub use function_key::FunctionKey;
+pub use gamepad::GamepadConfig;
 pub use identity::canonical_device_key;
 pub use key_trigger::{KeyModifiers, KeyTrigger, KeyboardConfig, ParseTriggerError};
+pub use macros::{MACRO_NAME_MAX, MacroLibraryError, MacroUse, MacroUseControl};
 pub use revision::ConfigRevision;
 pub use settings::LightSettings;
 pub use settings::{
-    AppIcon, AppSettings, Appearance, AssetSourcePreference, CameraControls, CameraStreamMode,
-    DeviceViewMode, GKeyOwner, GamingKeyMode, GlideShape, Lighting, MomentumParams,
-    MomentumScrolling, MouseProfileTarget, OnboardMemory, SMARTSHIFT_AUTO_DISENGAGE_DEFAULT,
-    SMARTSHIFT_MIN_AUTO_DISENGAGE, ScrollResolution, SmartShift, ThumbwheelSensitivity, UiScale,
-    VerticalScrollSensitivity, WheelMode,
+    ACTION_FEEDBACK_MAX_MS, ACTION_FEEDBACK_MIN_MS, ActionFeedbackDuration, AppIcon, AppSettings,
+    Appearance, AssetSourcePreference, CameraControls, CameraStreamMode, DeviceViewMode,
+    GESTURE_HINT_MAX_DELAY_MS, GESTURE_HINT_MIN_DELAY_MS, GKeyOwner, GamingKeyMode,
+    GestureHintDelay, GlideShape, Lighting, MomentumParams, MomentumScrolling, MouseProfileTarget,
+    OnboardMemory, SMARTSHIFT_AUTO_DISENGAGE_DEFAULT, SMARTSHIFT_MIN_AUTO_DISENGAGE,
+    ScrollResolution, SmartShift, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
+    WheelMode,
 };
+pub use wheel_zoom::{WheelZoom, WheelZoomParams, ZoomModifier};
 
 use crate::app::AppAliases;
-use crate::binding::Action;
+use crate::binding::{Action, KeyMacro};
 #[cfg(all(test, feature = "fs"))]
 use crate::binding::{Binding, ButtonId, GestureDirection};
 /// The schema version the current build produces. Bumped whenever the
 /// persisted shape or enum vocabulary changes; readers inspect this value
 /// before consuming the rest of the file.
+///
+/// v13 stores an Actions Ring layout as an ordered `items` list instead of
+/// eight named `slots`, so a ring holds any number of items, spread evenly,
+/// and an item may be a `folder` of further items or carry an `image`. A
+/// device may also hold further named `rings`, opened by
+/// `ShowNamedActionsRing`. A v12 layout's `slots` load in their clockwise
+/// order and save as `items`; the bump makes a v12 build refuse the new shape
+/// at the version check.
+///
+/// v12 adds the per-device [`DeviceConfig::wheel_zoom`] table and lets a
+/// `CustomShortcut` carry a user-chosen name, stored as
+/// `{ CustomShortcut = { keys = "...", label = "..." } }`. Older files omit
+/// `wheel_zoom` and keep bare chord strings for unnamed shortcuts, so nothing
+/// older needs migrating; the bump makes a v11 build refuse a file that may
+/// hold either at the version check, instead of failing on the unknown device
+/// field or binding shape.
+///
+/// The `[macros]` library is optional and did not require a version bump: a
+/// file without it loads with an empty library, and a config that holds no
+/// macro, macro binding or main-wheel binding is written exactly as before,
+/// so an older build still reads it.
 ///
 /// v11 adds the `[flow]` section for cross-machine device handoff. Nothing
 /// older needs migrating, and a file without it loads as disabled Flow. The
@@ -132,7 +163,7 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// next save; [`Config::load_from_path`] accepts supported versions `1` through
 /// [`SCHEMA_VERSION`] so an invalid or forward file fails loudly instead of
 /// silently losing bindings.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// Top-level config document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +213,12 @@ pub struct Config {
     /// rejects an `app:` profile key that names no alias here.
     #[serde(default, skip_serializing_if = "AppAliases::is_empty")]
     pub apps: AppAliases,
+    /// The macro library: timed keyboard macros saved under a name, each
+    /// stored as its source text. A binding plays one through
+    /// [`Action::SavedMacro`], so one edit here reaches every binding that
+    /// names it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, KeyMacro>,
 }
 
 impl Default for Config {
@@ -195,6 +232,7 @@ impl Default for Config {
             ephemeral: false,
             keyboard: KeyboardConfig::default(),
             apps: AppAliases::default(),
+            macros: BTreeMap::new(),
         }
     }
 }

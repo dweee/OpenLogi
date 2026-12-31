@@ -63,14 +63,14 @@ fn test_dispatcher() -> (
 /// A hold of `press` begun now.
 fn held(press: PressToken) -> PressPhase {
     PressPhase::HeldAsGesture {
-        hold: GestureHold::new(press, Instant::now()),
+        hold: GestureHold::new(press, Instant::now(), None),
     }
 }
 
 /// A hold of `press` already past the swipe gate, so its next long-enough
 /// motion commits.
 fn held_for_swipe(press: PressToken) -> PressPhase {
-    let mut hold = GestureHold::new(press, Instant::now());
+    let mut hold = GestureHold::new(press, Instant::now(), None);
     hold.swipe.backdate_hold_for_test();
     PressPhase::HeldAsGesture { hold }
 }
@@ -198,7 +198,7 @@ fn an_aged_hold_yields_to_a_new_buttons_press() {
     presses.press(
         ButtonId::Back,
         PressPhase::HeldAsGesture {
-            hold: GestureHold::new(token(1, ButtonId::Back), pressed_at),
+            hold: GestureHold::new(token(1, ButtonId::Back), pressed_at, None),
         },
     );
     assert!(
@@ -426,7 +426,7 @@ fn queued_key_action_retains_its_press_time_target() {
     );
     assert_eq!(
         queued.recv().expect("action should be queued"),
-        (Action::BrowserBack, target, PressControl::Key(keycode))
+        QueuedAction::Bound(Action::BrowserBack, target, PressControl::Key(keycode))
     );
     assert!(owner.shutdown());
 }
@@ -1334,4 +1334,348 @@ fn a_re_press_ends_a_lost_hold_before_its_motion_commits_a_phantom_swipe() {
     );
     assert_eq!(back(false), EventDisposition::Suppress);
     assert!(owner.shutdown());
+}
+
+/// Wheel zoom takes its modifier held alone. Otherwise Command, Control or
+/// Option keeps a tick native, so apps that act once per notch see one tick,
+/// unless Accessibility Zoom claims the keys and zooms with the smoothed
+/// stream.
+#[test]
+fn the_keys_held_decide_whether_a_wheel_tick_zooms_smooths_or_stays_native() {
+    use openlogi_core::config::{Config, WheelZoom};
+
+    let mut config = Config::default();
+    config.set_wheel_zoom(
+        "mouse",
+        WheelZoom {
+            enabled: true,
+            ..WheelZoom::default()
+        },
+    );
+    let zoom = config.wheel_zoom_for("mouse");
+    let keys = |shift, control, command, accessibility_zoom| WheelKeys {
+        held: KeyModifiers {
+            shift,
+            control,
+            option: false,
+            command,
+        },
+        accessibility_zoom,
+    };
+    let up = ScrollDelta::wheel_ticks(0.0, 1.0);
+    let tick = |zoom, keys| wheel_tick(zoom, keys, up);
+
+    assert_eq!(
+        tick(zoom, keys(false, false, true, false)),
+        WheelTick::Zoom(ZoomStep::In)
+    );
+    assert_eq!(
+        wheel_tick(
+            zoom,
+            keys(false, false, true, false),
+            ScrollDelta::wheel_ticks(0.0, -1.0)
+        ),
+        WheelTick::Zoom(ZoomStep::Out)
+    );
+    assert_eq!(
+        tick(None, keys(false, false, true, false)),
+        WheelTick::Native
+    );
+    assert_eq!(
+        tick(zoom, keys(false, true, false, false)),
+        WheelTick::Native
+    );
+    assert_eq!(
+        tick(zoom, keys(true, false, true, false)),
+        WheelTick::Native
+    );
+    assert_eq!(
+        tick(zoom, keys(false, false, false, false)),
+        WheelTick::Smooth
+    );
+    assert_eq!(
+        tick(zoom, keys(true, false, false, false)),
+        WheelTick::Smooth
+    );
+    assert_eq!(
+        tick(zoom, keys(false, false, true, true)),
+        WheelTick::Smooth
+    );
+    assert_eq!(
+        tick(None, keys(false, true, false, true)),
+        WheelTick::Smooth
+    );
+}
+
+/// Each notch is paced at its arrival, so spaced notches all zoom even while
+/// the worker is too busy to read them; one closer than the interval is
+/// swallowed without a step.
+#[test]
+fn spaced_zoom_notches_queue_while_the_worker_is_busy() {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let mut pace = StepPace::default();
+    let start = Instant::now();
+    for at in [0, 40, 80, 90] {
+        assert_eq!(
+            queue_zoom_step(
+                &tx,
+                &mut pace,
+                ZoomStep::In,
+                start + Duration::from_millis(at)
+            ),
+            EventDisposition::Suppress,
+            "notch at {at} ms"
+        );
+    }
+    assert_eq!(rx.try_iter().count(), 3);
+}
+
+fn wheel_maps(bindings: impl IntoIterator<Item = (ButtonId, Binding)>) -> SharedHookMaps {
+    Arc::new(RwLock::new(HookMaps {
+        bindings: bindings.into_iter().collect(),
+        ..HookMaps::default()
+    }))
+}
+
+/// A wheel direction bound to a macro fires it once per notch and swallows
+/// the turn; the unbound direction is left to the ordinary scroll path.
+#[test]
+fn a_bound_wheel_direction_fires_once_per_notch_and_swallows_the_turn() {
+    let key_macro = Action::Macro("tap 4\nwait 100\ntap Up x4".parse().expect("valid macro"));
+    let hooks = wheel_maps([(ButtonId::WheelScrollUp, Binding::Single(key_macro.clone()))]);
+    let (actions, queued) = mpsc::sync_channel(8);
+    let target = ActionDispatchTarget::SafariProcess(417);
+    let now = Instant::now();
+    WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
+    let turn = |ticks: f64, after_ms: u64| {
+        handle_wheel_turn(
+            ScrollDelta::wheel_ticks(0.0, ticks),
+            &hooks,
+            &actions,
+            || Some(417),
+            || false,
+            now + Duration::from_millis(after_ms),
+        )
+    };
+
+    assert_eq!(turn(1.0, 0), Some(EventDisposition::Suppress));
+    assert_eq!(
+        queued.try_recv().expect("the notch queues the macro"),
+        QueuedAction::Bound(
+            key_macro.clone(),
+            target,
+            PressControl::Button(ButtonId::WheelScrollUp)
+        )
+    );
+    queued.try_recv().expect_err("one notch, one action");
+
+    // Part of a notch is swallowed without firing, and completes later.
+    assert_eq!(turn(0.5, 10), Some(EventDisposition::Suppress));
+    queued.try_recv().expect_err("nothing else queued");
+    assert_eq!(turn(0.5, 20), Some(EventDisposition::Suppress));
+    assert_eq!(queued.try_iter().count(), 1);
+
+    assert_eq!(
+        turn(-1.0, 30),
+        None,
+        "the unbound direction scrolls natively"
+    );
+    queued.try_recv().expect_err("nothing else queued");
+}
+
+/// With one direction bound, turning the other way scrolls natively and
+/// also forgets the part-notch already turned: coming back needs a whole
+/// notch again, not just what was missing before the reversal.
+#[test]
+fn wheel_reversal_with_one_bound_direction() {
+    let key_macro = Action::Macro("tap A".parse().expect("valid macro"));
+    let hooks = wheel_maps([(ButtonId::WheelScrollUp, Binding::Single(key_macro))]);
+    let (actions, queued) = mpsc::sync_channel(8);
+    let now = Instant::now();
+    WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
+    let turn = |ticks: f64, after_ms: u64| {
+        handle_wheel_turn(
+            ScrollDelta::wheel_ticks(0.0, ticks),
+            &hooks,
+            &actions,
+            || None,
+            || false,
+            now + Duration::from_millis(after_ms),
+        )
+    };
+
+    assert_eq!(turn(0.75, 0), Some(EventDisposition::Suppress));
+    assert_eq!(turn(-0.75, 10), None, "the unbound direction scrolls");
+    assert_eq!(turn(0.25, 20), Some(EventDisposition::Suppress));
+    queued
+        .try_recv()
+        .expect_err("the carry from before the reversal is gone");
+    assert_eq!(turn(0.75, 30), Some(EventDisposition::Suppress));
+    assert_eq!(
+        queued.try_iter().count(),
+        1,
+        "a whole notch since the reversal"
+    );
+}
+
+#[test]
+fn a_wheel_bound_to_its_own_scroll_or_to_a_held_action_scrolls_natively() {
+    let (actions, queued) = mpsc::sync_channel(8);
+    let now = Instant::now();
+    WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
+    for binding in [
+        Binding::Single(Action::ScrollUp),
+        Binding::Single(Action::HoldModifier(
+            "Ctrl".parse().expect("valid modifier"),
+        )),
+        Binding::Single(Action::EasySwitchChannel1),
+    ] {
+        let hooks = wheel_maps([(ButtonId::WheelScrollUp, binding)]);
+        assert_eq!(
+            handle_wheel_turn(
+                ScrollDelta::wheel_ticks(0.0, 1.0),
+                &hooks,
+                &actions,
+                || None,
+                || false,
+                now,
+            ),
+            None
+        );
+    }
+    let hooks = wheel_maps([(ButtonId::WheelScrollUp, Binding::Single(Action::VolumeUp))]);
+    for delta in [
+        ScrollDelta::wheel_ticks(1.0, 0.0),
+        ScrollDelta::pixels(0.0, 30.0),
+    ] {
+        assert_eq!(
+            handle_wheel_turn(delta, &hooks, &actions, || None, || false, now),
+            None,
+            "{delta:?} is not a turn of the main wheel"
+        );
+    }
+    queued.try_recv().expect_err("nothing else queued");
+}
+
+/// With the action queue already full, a bound turn queues nothing, so it
+/// is passed through as a scroll instead of vanishing.
+#[test]
+fn wheel_queue_failure_passes_through() {
+    let hooks = wheel_maps([(
+        ButtonId::WheelScrollDown,
+        Binding::Single(Action::VolumeDown),
+    )]);
+    let (actions, queued) = mpsc::sync_channel(1);
+    WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
+    let turn = |ticks: f64| {
+        handle_wheel_turn(
+            ScrollDelta::wheel_ticks(0.0, ticks),
+            &hooks,
+            &actions,
+            || None,
+            || false,
+            Instant::now(),
+        )
+    };
+
+    assert_eq!(turn(-1.0), Some(EventDisposition::Suppress));
+    // The queue now holds that action and has no room for another.
+    assert_eq!(turn(-1.0), None, "nothing queued: the turn scrolls");
+    assert_eq!(turn(-3.0), None);
+    assert_eq!(queued.try_iter().count(), 1);
+    // Room again: the next notch fires and is swallowed.
+    assert_eq!(turn(-1.0), Some(EventDisposition::Suppress));
+    assert_eq!(queued.try_iter().count(), 1);
+}
+
+/// A burst that fills the action queue drops the notches that do not fit
+/// instead of blocking the hook; the turn fired, so it stays swallowed.
+#[test]
+fn a_wheel_burst_never_blocks_on_a_full_action_queue() {
+    let hooks = wheel_maps([(
+        ButtonId::WheelScrollDown,
+        Binding::Single(Action::VolumeDown),
+    )]);
+    let (actions, queued) = mpsc::sync_channel(2);
+    WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
+    assert_eq!(
+        handle_wheel_turn(
+            ScrollDelta::wheel_ticks(0.0, -30.0),
+            &hooks,
+            &actions,
+            || None,
+            || false,
+            Instant::now(),
+        ),
+        Some(EventDisposition::Suppress)
+    );
+    assert_eq!(queued.try_iter().count(), 2);
+}
+
+/// Accessibility Zoom takes a turn made with its modifiers held: the bound
+/// action must not run in its place.
+#[test]
+fn a_turn_that_zooms_the_screen_is_left_alone() {
+    let hooks = wheel_maps([(ButtonId::WheelScrollUp, Binding::Single(Action::VolumeUp))]);
+    let (actions, queued) = mpsc::sync_channel(8);
+    WHEEL_NOTCHES.with_borrow_mut(wheel::WheelNotches::clear);
+    let turn = |zooming: bool| {
+        handle_wheel_turn(
+            ScrollDelta::wheel_ticks(0.0, 1.0),
+            &hooks,
+            &actions,
+            || None,
+            || zooming,
+            Instant::now(),
+        )
+    };
+    assert_eq!(turn(true), None);
+    queued.try_recv().expect_err("the turn zooms instead");
+    assert_eq!(turn(false), Some(EventDisposition::Suppress));
+    assert_eq!(queued.try_iter().count(), 1);
+}
+
+/// An OS-hook gesture hold ends its hint on the swipe that commits, and a
+/// hold that ends without one ends it as it goes.
+#[test]
+fn a_hook_gesture_holds_hint_ends_with_its_first_swipe_or_the_hold() {
+    use crate::gesture_hint::GestureHoldId;
+    use crate::runtime::{ActionRequest, GestureHintLease};
+
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let lease = |hold| GestureHintLease {
+        hold,
+        requests: requests.clone(),
+    };
+    let swiped = GestureHoldId::next();
+    let mut hold = GestureHold::new(
+        token(1, ButtonId::Back),
+        Instant::now(),
+        Some(lease(swiped)),
+    );
+    hold.swipe.backdate_hold_for_test();
+    let mut presses = ButtonPresses::default();
+    presses.press(ButtonId::Back, PressPhase::HeldAsGesture { hold });
+    assert!(received.try_recv().is_err(), "a hold keeps its hint");
+    let committed = presses.accumulate(GESTURE_SWIPE_THRESHOLD * 2, 0);
+    assert!(committed.is_some(), "the swipe commits");
+    assert_eq!(
+        received.try_recv().ok(),
+        Some(ActionRequest::GestureHoldEnded { hold: swiped })
+    );
+    drop(presses.release(ButtonId::Back));
+    assert!(received.try_recv().is_err(), "the hint ended only once");
+
+    let released = GestureHoldId::next();
+    let hold = GestureHold::new(
+        token(2, ButtonId::Back),
+        Instant::now(),
+        Some(lease(released)),
+    );
+    presses.press(ButtonId::Back, PressPhase::HeldAsGesture { hold });
+    drop(presses.release(ButtonId::Back));
+    assert_eq!(
+        received.try_recv().ok(),
+        Some(ActionRequest::GestureHoldEnded { hold: released })
+    );
 }

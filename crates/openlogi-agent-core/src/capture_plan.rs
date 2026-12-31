@@ -15,7 +15,9 @@ use openlogi_core::binding::{
     Action, Binding, ButtonId, GamingLayout, GestureDirection, default_binding,
 };
 use openlogi_core::bindings::{button_bindings_for, hidpp_gesture_maps_for, oshook_gestures_for};
-use openlogi_core::config::{Config, MomentumScrolling, OnboardMemory, ThumbwheelSensitivity};
+use openlogi_core::config::{
+    Config, MomentumScrolling, OnboardMemory, ThumbwheelSensitivity, WheelZoomParams,
+};
 use openlogi_core::device_order::PhysicalDeviceKey;
 use openlogi_hid::DeviceRoute;
 use openlogi_hid::reprog_controls::DPI_MODE_SHIFT_CIDS;
@@ -78,6 +80,10 @@ pub struct DispatchPlan {
     /// which [`plan_for_device`] cannot see: the orchestrator fills it in,
     /// as it does `pointer`.
     pub invert_wheel: bool,
+    /// This device's wheel zoom, `None` while it is off: holding its
+    /// modifier turns each notch of the diverted main wheel into a zoom step
+    /// instead of scrolling.
+    pub wheel_zoom: Option<WheelZoomParams>,
     /// This device's effective momentum-scrolling settings (device override
     /// or the app-wide default), carried with each report of its diverted
     /// main wheel.
@@ -87,6 +93,28 @@ pub struct DispatchPlan {
     pub(crate) pointer: Option<PointerSelection>,
     /// Bindings used while G-Shift is held.
     pub shift_bindings: BTreeMap<ButtonId, Binding>,
+    /// The mouse's route when it supports haptics and the user has opted in.
+    pub gesture_haptics: Option<DeviceRoute>,
+}
+
+impl DispatchPlan {
+    /// Which mouse to tap if the worker dispatches this gesture's action.
+    pub(crate) fn gesture_tap(
+        &self,
+        button: ButtonId,
+        direction: GestureDirection,
+        action: &Action,
+    ) -> Option<DeviceRoute> {
+        // Clicks already have physical feedback. Side gestures can also run
+        // through the OS hook, which never taps.
+        if !button.is_hidpp_gesture_source()
+            || direction == GestureDirection::Click
+            || *action == Action::None
+        {
+            return None;
+        }
+        self.gesture_haptics.clone()
+    }
 }
 
 /// One device's independently versioned hardware target and dispatch plan.
@@ -312,6 +340,20 @@ pub struct PlanDevice<'a> {
     pub layout: Option<&'a GamingLayout>,
 }
 
+fn has_custom_thumbwheel_binding(bindings: &BTreeMap<ButtonId, Binding>) -> bool {
+    [
+        ButtonId::Thumbwheel,
+        ButtonId::ThumbwheelScrollUp,
+        ButtonId::ThumbwheelScrollDown,
+    ]
+    .iter()
+    .any(|button| {
+        bindings
+            .get(button)
+            .is_some_and(|binding| binding.click_action() != default_binding(*button))
+    })
+}
+
 /// Build one device's plan from the config (per-app effective for `app`).
 #[must_use]
 pub fn plan_for_device(
@@ -402,17 +444,6 @@ pub fn plan_for_device(
             })
         })
         .collect();
-    let thumbwheel_bindings_nondefault = [
-        ButtonId::Thumbwheel,
-        ButtonId::ThumbwheelScrollUp,
-        ButtonId::ThumbwheelScrollDown,
-    ]
-    .iter()
-    .any(|button| {
-        bindings
-            .get(button)
-            .is_some_and(|binding| binding.click_action() != default_binding(*button))
-    });
     let thumbwheel_sensitivity = config.thumbwheel_sensitivity(config_key);
     DeviceCapturePlan {
         target: CaptureTarget {
@@ -420,7 +451,7 @@ pub fn plan_for_device(
             route,
             spec: CaptureSpec {
                 capture_thumbwheel: thumbwheel_sensitivity != ThumbwheelSensitivity::DEFAULT
-                    || thumbwheel_bindings_nondefault,
+                    || has_custom_thumbwheel_binding(&bindings),
                 divert_gesture_sources: GESTURE_SOURCE_BUTTONS
                     .into_iter()
                     .filter(|(_, button)| gesture_bindings.contains_key(button))
@@ -433,6 +464,9 @@ pub fn plan_for_device(
                 // its current link, so the orchestrator fills it in.
                 divert_main_wheel: None,
                 onboard: None,
+                // Needs to know which sessions the device gets, so the
+                // orchestrator fills it in.
+                release_leaks: false,
             },
             rearm_generation,
         },
@@ -443,9 +477,11 @@ pub fn plan_for_device(
             side_gesture_bindings,
             thumbwheel_sensitivity,
             invert_wheel: false,
+            wheel_zoom: config.wheel_zoom_for(config_key),
             momentum: config.momentum_scrolling(config_key),
             pointer: None,
             shift_bindings: shift_bindings_for(config, config_key),
+            gesture_haptics: None,
         },
     }
 }
@@ -464,6 +500,32 @@ mod tests {
         DeviceRoute::Bolt {
             receiver_uid: "cafe".into(),
             slot: 2,
+        }
+    }
+
+    #[test]
+    fn only_hidpp_swipes_with_an_action_can_tap() {
+        use ButtonId::{Back, DpiToggle, Forward, GestureButton, HapticPanel, MiddleClick};
+        use GestureDirection::{Click, Down, Left, Right, Up};
+
+        let mut plan =
+            plan_for_device(&Config::default(), "mouse", route(), None, 0, true).dispatch;
+        assert_eq!(plan.gesture_tap(GestureButton, Left, &Action::Copy), None);
+
+        plan.gesture_haptics = Some(route());
+        for button in [GestureButton, HapticPanel, DpiToggle] {
+            for direction in [Left, Right, Up, Down] {
+                assert_eq!(
+                    plan.gesture_tap(button, direction, &Action::Copy),
+                    Some(route()),
+                    "{button:?} swipe {direction}"
+                );
+            }
+            assert_eq!(plan.gesture_tap(button, Click, &Action::Copy), None);
+            assert_eq!(plan.gesture_tap(button, Left, &Action::None), None);
+        }
+        for button in [Back, Forward, MiddleClick] {
+            assert_eq!(plan.gesture_tap(button, Left, &Action::Copy), None);
         }
     }
 
@@ -568,6 +630,125 @@ mod tests {
         match &plan.target.spec.onboard {
             Some(OnboardTarget::Host(host)) => Some(host.slots.clone()),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn g604_routes_existing_click_bindings_to_their_physical_slots() {
+        let mut cfg = Config::default();
+        let layout = GamingLayout::for_model_key("0b024").unwrap();
+        let plan = |config: &Config| {
+            super::plan_for_device(
+                config,
+                super::PlanDevice {
+                    physical_key: PhysicalDeviceKey::parse("unit:12345678").unwrap(),
+                    config_key: "g604",
+                    route: DeviceRoute::Direct {
+                        vendor_id: 0x046d,
+                        product_id: 0xb024,
+                    },
+                    layout: Some(layout),
+                },
+                None,
+                0,
+                true,
+            )
+            .with_onboard(config, Some(layout))
+        };
+
+        assert!(host_slots(&plan(&cfg)).is_none());
+        for (button, action) in [
+            (ButtonId::MiddleClick, Action::SelectAll),
+            (ButtonId::Back, Action::Paste),
+            (ButtonId::Forward, Action::Copy),
+        ] {
+            cfg.set_binding("g604", button, Binding::Single(action));
+        }
+
+        let mapped = plan(&cfg);
+        let slots = host_slots(&mapped).unwrap();
+        assert_eq!(slots[0], (ButtonId::LeftClick, SlotRoute::Native));
+        assert_eq!(slots[1], (ButtonId::RightClick, SlotRoute::Native));
+        for (slot, button, action) in [
+            (2, ButtonId::MiddleClick, Action::SelectAll),
+            (4, ButtonId::Back, Action::Paste),
+            (5, ButtonId::Forward, Action::Copy),
+        ] {
+            assert_eq!(slots[slot], (button, SlotRoute::Captured));
+            assert_eq!(mapped.dispatch.bindings[&button].click_action(), action);
+        }
+
+        cfg.app_settings.capture_mouse_events = false;
+        assert!(host_slots(&plan(&cfg)).is_none());
+    }
+
+    #[test]
+    fn g604_supports_lightspeed_and_ble_gshift_dpi_shift_and_all_13_slots() {
+        for (model_key, route) in [
+            (
+                "04085",
+                DeviceRoute::Bolt {
+                    receiver_uid: "c539:deadbeef".into(),
+                    slot: 1,
+                },
+            ),
+            (
+                "0b024",
+                DeviceRoute::Direct {
+                    vendor_id: 0x046d,
+                    product_id: 0xb024,
+                },
+            ),
+        ] {
+            let layout = GamingLayout::for_model_key(model_key)
+                .expect("G604 resolves on both Lightspeed and BLE");
+            assert_eq!(layout.slots.len(), 13);
+            assert_eq!(layout.stock_dpi_presets, &[400, 800, 1600, 3200]);
+
+            // Binding G-Shift on G4 enters host mode and maps all 13 0x8110 slots.
+            let mut cfg = Config::default();
+            cfg.set_binding("g604", ButtonId::G4, Binding::Single(Action::GShift));
+            let plan = super::plan_for_device(
+                &cfg,
+                super::PlanDevice {
+                    physical_key: PhysicalDeviceKey::parse("unit:12345678").unwrap(),
+                    config_key: "g604",
+                    route: route.clone(),
+                    layout: Some(layout),
+                },
+                None,
+                0,
+                true,
+            )
+            .with_onboard(&cfg, Some(layout));
+
+            let slots = host_slots(&plan).expect("G-Shift activates host mode");
+            assert_eq!(slots.len(), 13);
+            assert_eq!(slots[3], (ButtonId::G4, SlotRoute::Captured));
+            assert_eq!(slots[9], (ButtonId::DpiDown, SlotRoute::Captured));
+            assert_eq!(slots[10], (ButtonId::DpiUp, SlotRoute::Captured));
+            assert_eq!(slots[11], (ButtonId::WheelTiltLeft, SlotRoute::Captured));
+            assert_eq!(slots[12], (ButtonId::WheelTiltRight, SlotRoute::Captured));
+
+            // Default (unmodified) G4 carries stock Action::DpiShift in dispatch.
+            let stock_cfg = Config::default();
+            let stock_plan = super::plan_for_device(
+                &stock_cfg,
+                super::PlanDevice {
+                    physical_key: PhysicalDeviceKey::parse("unit:12345678").unwrap(),
+                    config_key: "g604",
+                    route,
+                    layout: Some(layout),
+                },
+                None,
+                0,
+                true,
+            )
+            .with_onboard(&stock_cfg, Some(layout));
+            assert_eq!(
+                stock_plan.dispatch.bindings[&ButtonId::G4].click_action(),
+                Action::DpiShift
+            );
         }
     }
 

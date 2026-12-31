@@ -1,4 +1,4 @@
-//! Per-device settings: DPI and its presets, SmartShift, scroll inversion and resolution, the smooth wheel and its momentum scrolling, keeping the OS layout, the report rate, the camera preview's mode, and the stored bindings.
+//! Per-device settings: DPI and its presets, SmartShift, scroll inversion and resolution, the smooth wheel and its momentum scrolling, wheel zoom, keeping the OS layout, the report rate, the camera preview's mode, and the stored bindings.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -107,6 +107,25 @@ fn smooth_wheel_defaults_off_and_roundtrips_per_device() {
 }
 
 #[test]
+fn gesture_haptics_defaults_off_and_roundtrips_per_device() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.gesture_haptics("mouse"), GestureHaptics::Off);
+    cfg.set_gesture_haptics("mouse", GestureHaptics::Tap);
+    let body = toml::to_string_pretty(&cfg).expect("serialize");
+    assert!(body.contains("gesture_haptics = \"tap\""), "{body}");
+    let restored = write_and_read(&cfg);
+    assert_eq!(restored.gesture_haptics("mouse"), GestureHaptics::Tap);
+    assert_eq!(restored.gesture_haptics("absent"), GestureHaptics::Off);
+    cfg.set_gesture_haptics("mouse", GestureHaptics::Off);
+    let body = toml::to_string_pretty(&cfg).expect("serialize");
+    assert!(!body.contains("gesture_haptics"), "off is omitted: {body}");
+    assert_eq!(
+        write_and_read(&cfg).gesture_haptics("mouse"),
+        GestureHaptics::Off
+    );
+}
+
+#[test]
 fn a_smooth_wheel_opt_in_survives_route_adoption() {
     let route = "receiver:82839805:slot:2";
     let mut config = Config::default();
@@ -118,6 +137,72 @@ fn a_smooth_wheel_opt_in_survives_route_adoption() {
         "sanity: the route entry folded"
     );
     assert!(config.smooth_wheel("unit:4f4c4403"));
+}
+
+#[test]
+fn wheel_zoom_defaults_off_and_roundtrips_per_device() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.wheel_zoom_for("mouse"), None);
+    let zoom = WheelZoom {
+        enabled: true,
+        modifier: ZoomModifier::Option,
+        invert: true,
+    };
+    cfg.set_wheel_zoom("mouse", zoom);
+    let body = toml::to_string_pretty(&cfg).expect("serialize");
+    assert!(body.contains("modifier = \"option\""), "{body}");
+    assert_eq!(write_and_read(&cfg).wheel_zoom("mouse"), zoom);
+
+    // Turned off, the chosen modifier is kept for the next time.
+    let off = WheelZoom {
+        enabled: false,
+        ..zoom
+    };
+    cfg.set_wheel_zoom("mouse", off);
+    assert_eq!(write_and_read(&cfg).wheel_zoom("mouse"), off);
+    assert_eq!(cfg.wheel_zoom_for("mouse"), None);
+
+    cfg.set_wheel_zoom("mouse", WheelZoom::default());
+    let body = toml::to_string_pretty(&cfg).expect("serialize");
+    assert!(!body.contains("wheel_zoom"), "defaults are omitted: {body}");
+}
+
+#[test]
+fn a_wheel_zoom_table_loads_with_its_defaults_filled_in() {
+    let cfg: Config = toml::from_str(&format!(
+        "schema_version = {SCHEMA_VERSION}\n\
+         [devices.mouse.wheel_zoom]\n\
+         enabled = true\n"
+    ))
+    .expect("parse");
+    assert_eq!(
+        cfg.wheel_zoom("mouse"),
+        WheelZoom {
+            enabled: true,
+            modifier: ZoomModifier::Command,
+            invert: false,
+        }
+    );
+    let unknown = toml::from_str::<Config>(&format!(
+        "schema_version = {SCHEMA_VERSION}\n\
+         [devices.mouse.wheel_zoom]\n\
+         modifier = \"shift\"\n"
+    ));
+    assert!(unknown.is_err(), "Shift is not a zoom modifier");
+}
+
+#[test]
+fn a_gesture_haptics_choice_survives_route_adoption() {
+    let route = "receiver:82839805:slot:2";
+    let mut config = Config::default();
+    config.set_gesture_haptics(route, GestureHaptics::Tap);
+    let canonical = crate::device_order::PhysicalDeviceKey::parse("unit:4f4c4403").expect("valid");
+    assert!(config.adopt_route(&canonical, route, None));
+    assert!(
+        !config.devices.contains_key(route),
+        "sanity: the route entry folded"
+    );
+    assert_eq!(config.gesture_haptics("unit:4f4c4403"), GestureHaptics::Tap);
 }
 
 #[test]
@@ -739,4 +824,93 @@ fn gshift_is_held_only_by_a_plain_binding() {
     );
     cfg.set_binding("g502", ButtonId::Forward, Binding::Single(Action::GShift));
     assert!(cfg.uses_gshift("g502"));
+}
+
+#[test]
+fn a_virtual_gamepad_keeps_its_button_map_while_off() {
+    use crate::binding::{GamepadButton, VIRTUAL_GAMEPAD_SUPPORTED};
+
+    let mut cfg = Config::default();
+    cfg.set_binding("mx4", ButtonId::Back, Binding::Single(Action::Copy));
+    cfg.set_gamepad_button("mx4", ButtonId::Back, Some(GamepadButton::A));
+    cfg.set_gamepad_rumble("mx4", false);
+    assert!(cfg.virtual_gamepad("mx4").is_none(), "the pad starts off");
+    assert_eq!(
+        cfg.effective_bindings("mx4", None).get(&ButtonId::Back),
+        Some(&Binding::Single(Action::Copy)),
+        "an off pad leaves the button its binding"
+    );
+
+    cfg.set_virtual_gamepad("mx4", true);
+    let restored = write_and_read(&cfg);
+    let settings = restored.gamepad_settings("mx4");
+    assert!(settings.enabled);
+    assert!(!settings.rumble);
+    assert_eq!(
+        settings.buttons.get(&ButtonId::Back),
+        Some(&GamepadButton::A)
+    );
+    let back = restored
+        .effective_bindings("mx4", Some("com.example.game"))
+        .remove(&ButtonId::Back);
+    if VIRTUAL_GAMEPAD_SUPPORTED {
+        assert_eq!(
+            back,
+            Some(Binding::Single(Action::GamepadButton(GamepadButton::A))),
+            "a mapped button presses the pad in every app"
+        );
+        assert_eq!(
+            restored
+                .virtual_gamepads()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            ["mx4"]
+        );
+    } else {
+        assert_eq!(back, Some(Binding::Single(Action::Copy)));
+        assert_eq!(restored.virtual_gamepads().count(), 0);
+    }
+}
+
+#[test]
+fn an_untouched_virtual_gamepad_stays_out_of_the_file() {
+    let mut cfg = Config::default();
+    cfg.set_dpi("mx4", Dpi::new(1600));
+    let text = toml::to_string(&cfg).expect("the config serializes");
+    assert!(!text.contains("gamepad"), "{text}");
+}
+
+#[test]
+fn a_virtual_gamepad_never_takes_a_main_click() {
+    use crate::binding::{GamepadButton, VIRTUAL_GAMEPAD_SUPPORTED};
+
+    let mut cfg = Config::default();
+    cfg.set_virtual_gamepad("mx4", true);
+    cfg.set_gamepad_button("mx4", ButtonId::LeftClick, Some(GamepadButton::A));
+    assert!(
+        cfg.gamepad_settings("mx4").buttons.is_empty(),
+        "mapping a main click is refused"
+    );
+
+    // As a hand edit of `config.toml` would leave it.
+    let mut edited = cfg.clone();
+    let buttons = &mut edited
+        .devices
+        .get_mut("mx4")
+        .expect("the pad's device entry")
+        .gamepad
+        .buttons;
+    buttons.insert(ButtonId::RightClick, GamepadButton::B);
+    buttons.insert(ButtonId::Back, GamepadButton::A);
+    let bindings = edited.effective_bindings("mx4", None);
+    assert!(
+        !bindings.contains_key(&ButtonId::RightClick),
+        "a hand-edited main click keeps its own binding"
+    );
+    if VIRTUAL_GAMEPAD_SUPPORTED {
+        assert_eq!(
+            bindings.get(&ButtonId::Back),
+            Some(&Binding::Single(Action::GamepadButton(GamepadButton::A)))
+        );
+    }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use openlogi_camera::Camera;
 use openlogi_core::binding::{
-    Action, ActionRingIcon, ActionRingSlot, Binding, ButtonId, GestureDirection, RingAction,
+    Action, ActionRingIcon, Binding, ButtonId, GestureDirection, RingAction,
 };
 use openlogi_core::config::{
     Config, DeviceIdentity, LightSettings, Lighting, ScrollResolution, ThumbwheelSensitivity,
@@ -57,6 +57,8 @@ mod easy_switch;
 mod flow;
 mod fn_lock;
 pub(crate) mod force_sensing;
+mod gamepad;
+mod gesture_haptics;
 pub(crate) mod keypad_pages;
 mod light_adoption;
 mod lighting;
@@ -71,6 +73,7 @@ mod smooth_wheel;
 mod transient_identity;
 mod wheel_hold;
 mod wheel_resolution;
+mod wheel_zoom;
 
 /// Config key of the mouse [`direct_inventory`] builds with a real unit id.
 ///

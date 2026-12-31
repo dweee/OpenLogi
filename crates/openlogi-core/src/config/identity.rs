@@ -7,7 +7,9 @@
 
 #[cfg(test)]
 use crate::binding::{Action, ButtonId};
-use crate::config::{Config, DeviceConfig, GKeyOwner, GamingKeyMode};
+use crate::config::{
+    Config, DeviceConfig, GKeyOwner, GamepadConfig, GamingKeyMode, GestureHaptics,
+};
 #[cfg(test)]
 use crate::config::{LightSettings, Lighting, LinkConfig};
 use crate::device::Capabilities;
@@ -267,6 +269,7 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
         device.links.entry(key).or_insert(value);
     }
     fold_maps(device, &mut legacy, route_key);
+    fold_wholes(device, &mut legacy, route_key);
 
     let link = device.links.entry(route_key.to_string()).or_default();
     if let Some(capabilities) = legacy
@@ -310,6 +313,11 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
     // `smooth_wheel` is a bare opt-in with no per-link slot: for the same
     // reason only a legacy `true` is evidence of a choice, so it carries over.
     device.smooth_wheel |= legacy.smooth_wheel;
+    // Gesture haptics are the same kind of opt-in: only a legacy choice other
+    // than off is evidence the user made one.
+    if device.gesture_haptics == GestureHaptics::Off {
+        device.gesture_haptics = legacy.gesture_haptics;
+    }
     // Handing the G-keys to OpenLogi is the same kind of bare opt-in.
     if legacy.g_key_owner == GKeyOwner::OpenLogi {
         device.g_key_owner = GKeyOwner::OpenLogi;
@@ -344,6 +352,7 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
     fold_option_field!(camera_stream_mode);
     fold_option_field!(thumbwheel_sensitivity);
     fold_option_field!(momentum_scrolling);
+    fold_option_field!(wheel_zoom);
     fold_option_field!(fn_lock);
     fold_option_field!(keep_os_layout);
     fold_option_field!(onboard_memory);
@@ -382,6 +391,17 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
     fold_if_empty!(host_switch_targets);
     fold_if_empty!(gshift_bindings);
 
+    // `enabled` defaults to `true` and is only ever persisted when `false`,
+    // so a legacy `false` is a deliberate "leave this device alone" choice
+    // that must not be lost under a canonical entry that never opted out.
+    if device.enabled && !legacy.enabled {
+        device.enabled = false;
+    }
+}
+
+/// The settings of [`fold`] that are one choice and move whole: a canonical
+/// entry that has its own keeps it, and the displaced one is logged.
+fn fold_wholes(device: &mut DeviceConfig, legacy: &mut DeviceConfig, route_key: &str) {
     // `ActionRingConfig` has its own notion of "unset". Two configured rings
     // cannot be merged — the slots are positional — so the canonical one wins
     // and the displaced one is logged, as elsewhere.
@@ -395,11 +415,16 @@ pub(super) fn fold(device: &mut DeviceConfig, mut legacy: DeviceConfig, route_ke
         );
     }
 
-    // `enabled` defaults to `true` and is only ever persisted when `false`,
-    // so a legacy `false` is a deliberate "leave this device alone" choice
-    // that must not be lost under a canonical entry that never opted out.
-    if device.enabled && !legacy.enabled {
-        device.enabled = false;
+    // The virtual gamepad is one choice: its switch, rumble and button map
+    // only mean something together, so it moves whole like the ring.
+    if device.gamepad == GamepadConfig::default() {
+        device.gamepad = std::mem::take(&mut legacy.gamepad);
+    } else if legacy.gamepad != GamepadConfig::default() && device.gamepad != legacy.gamepad {
+        tracing::warn!(
+            %route_key,
+            field = "gamepad",
+            "virtual gamepad differs between merged entries; keeping the canonical one"
+        );
     }
 }
 

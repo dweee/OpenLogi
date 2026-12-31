@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use openlogi_core::config::GestureHaptics;
 use openlogi_core::device_order::PhysicalDeviceKey;
 use openlogi_hid::reprog_controls::BACK_CIDS;
 
@@ -161,6 +162,44 @@ fn published_plans_carry_the_held_wheel_inversion_of_the_link() {
         .first()
         .expect("the online device is planned");
     assert!(plan.dispatch.invert_wheel);
+}
+
+/// A device's gesture swipes tap its own route only while the user has
+/// gesture haptics on for it and it has a haptic engine.
+#[test]
+fn published_plans_tap_gesture_haptics_only_on_an_opted_in_haptic_mouse() {
+    let published_haptics = |gesture_haptics: GestureHaptics, haptic_feedback: bool| {
+        let mut config = Config::default();
+        config.set_gesture_haptics("a", gesture_haptics);
+        let mut device = dev("a", 1, true);
+        device.capabilities = Some(Capabilities {
+            haptic_feedback,
+            ..Capabilities::default()
+        });
+        let route = device.route.clone();
+        let mut orch = orchestrator(config);
+        orch.devices = vec![device];
+        orch.rebuild();
+        let published = orch.shared.capture_plans.borrow();
+        let plan = published
+            .plans()
+            .first()
+            .expect("the online device is planned");
+        (plan.dispatch.gesture_haptics.clone(), route)
+    };
+    let (tapped, route) = published_haptics(GestureHaptics::Tap, true);
+    assert!(tapped.is_some(), "the online device has a route");
+    assert_eq!(tapped, route);
+    assert_eq!(
+        published_haptics(GestureHaptics::Off, true).0,
+        None,
+        "not opted in"
+    );
+    assert_eq!(
+        published_haptics(GestureHaptics::Tap, false).0,
+        None,
+        "no haptic engine"
+    );
 }
 
 /// A smooth-wheel device's published plan asks its session to divert the
@@ -961,4 +1000,41 @@ fn two_mouse_hidpp_plans_are_device_scoped_while_hook_fallback_is_selected_devic
         hook_maps.gestures.contains_key(&ButtonId::Forward),
         "the passive Windows fallback is one selected-device map, not a per-source map"
     );
+}
+
+/// The keyboard session diverts and hands back keys in place as apps change
+/// (#2140). The gesture session on the same keyboard must neither restart for
+/// that nor clear a key the keyboard session diverts while it arms.
+#[test]
+fn a_keyboards_gesture_capture_ignores_the_keys_its_keyboard_session_diverts() {
+    let key = ButtonId::Control(openlogi_core::binding::Cid::RIGHT_PAGING);
+    let mut config = Config::default();
+    config.set_per_app_binding("keyboard", "editor", key, Some(Action::Undo));
+    let mut orch = orchestrator(config);
+    let mut keyboard = dev("keyboard", 2, true);
+    keyboard.kind = DeviceKind::Keyboard;
+    orch.devices = vec![dev("mouse", 1, true), keyboard];
+    let target = |orch: &Orchestrator, key: &str| {
+        let published = orch.shared.capture_plans.borrow();
+        published
+            .plans()
+            .iter()
+            .find(|plan| plan.dispatch.config_key == key)
+            .expect("a published plan")
+            .target
+            .clone()
+    };
+
+    orch.set_current_app(Some(ForegroundApp::unnamed("finder".into())));
+    let unbound = target(&orch, "keyboard");
+    let spec = sole_keyboard_spec(&orch).expect("the keyboard session stays up");
+    assert!(spec.wanted.is_empty());
+
+    orch.set_current_app(Some(ForegroundApp::unnamed("editor".into())));
+    let spec = sole_keyboard_spec(&orch).expect("the keyboard session stays up");
+    assert!(!spec.wanted.is_empty(), "the editor profile binds a key");
+    assert_eq!(target(&orch, "keyboard"), unbound);
+
+    assert!(!unbound.spec.release_leaks);
+    assert!(target(&orch, "mouse").spec.release_leaks);
 }

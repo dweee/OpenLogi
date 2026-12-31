@@ -50,6 +50,7 @@ mod tests {
     use cmd::fixture::record_profile::RecordProfileArgs;
     use cmd::fixture::verify::VerifyArgs;
     use cmd::fixture::{FixtureCmd, FixtureRecordCmd};
+    use cmd::haptic::{HapticAction, Waveform};
 
     /// Clap's own structural validation (arg ID collisions, invalid
     /// `conflicts_with` targets, etc.) — cheap and catches a broken derive
@@ -161,6 +162,47 @@ mod tests {
         }
     }
 
+    /// A script's bare `haptic play` is the light tick; the device filter may
+    /// come before or after the subcommand.
+    #[test]
+    fn haptic_play_defaults_to_a_tick_and_takes_a_waveform_and_device() {
+        for (argv, device, waveform) in [
+            (&["play"][..], None, Waveform::Tick),
+            (&["play", "confirm"], None, Waveform::Confirm),
+            (
+                &["--device", "MX", "play", "tick"],
+                Some("MX"),
+                Waveform::Tick,
+            ),
+            (
+                &["play", "confirm", "--device", "MX"],
+                Some("MX"),
+                Waveform::Confirm,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["openlogi", "haptic"].iter().chain(argv))
+                .unwrap_or_else(|error| panic!("{argv:?} parses: {error}"));
+            let Some(Command::Haptic(args)) = cli.cmd else {
+                panic!("expected haptic command for {argv:?}");
+            };
+            assert_eq!(args.device.as_deref(), device, "{argv:?}");
+            let HapticAction::Play { waveform: parsed } = args.action;
+            assert_eq!(parsed, waveform, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn haptic_rejects_an_unknown_waveform_and_a_missing_action() {
+        for argv in [&["haptic", "play", "buzz"][..], &["haptic"]] {
+            let error = Cli::try_parse_from(["openlogi"].iter().chain(argv)).expect_err("rejected");
+            assert_ne!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{argv:?}"
+            );
+        }
+    }
+
     #[test]
     fn backlight_help_explains_agent_requirement_and_selection_changes() {
         let help = Cli::try_parse_from(["openlogi", "backlight", "--help"]).unwrap_err();
@@ -237,6 +279,25 @@ mod tests {
                 assert_eq!(args.torque.map(std::num::NonZeroU8::get), Some(75));
             }
             other => panic!("expected Diag(Smartshift), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn diag_features_accepts_optional_device_filter() {
+        let unfiltered = Cli::try_parse_from(["openlogi", "diag", "features"])
+            .expect("unfiltered diag features parses");
+        match unfiltered.cmd.expect("subcommand present") {
+            Command::Diag(DiagCmd::Features(args)) => assert!(args.device.is_none()),
+            other => panic!("expected Diag(Features), got {other:?}"),
+        }
+
+        let filtered = Cli::try_parse_from(["openlogi", "diag", "features", "--device", "G604"])
+            .expect("filtered diag features parses");
+        match filtered.cmd.expect("subcommand present") {
+            Command::Diag(DiagCmd::Features(args)) => {
+                assert_eq!(args.device.as_deref(), Some("G604"));
+            }
+            other => panic!("expected Diag(Features), got {other:?}"),
         }
     }
 

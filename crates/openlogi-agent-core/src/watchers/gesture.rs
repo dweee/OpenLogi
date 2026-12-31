@@ -134,6 +134,9 @@ struct CapturedEvent {
     physical_key: PhysicalDeviceKey,
     session: HidppSessionId,
     input: CapturedInput,
+    /// When the forwarder received it: the manager may dispatch it later,
+    /// while it awaits another device's I/O.
+    arrived: Instant,
 }
 
 struct SessionDone {
@@ -219,6 +222,7 @@ fn spawn_input_forwarder(
                 physical_key: physical_key.clone(),
                 session: session.clone(),
                 input,
+                arrived: Instant::now(),
             }));
         }
     })
@@ -303,9 +307,12 @@ fn same_bindings(a: &DispatchPlan, b: &DispatchPlan) -> bool {
         side_gesture_bindings,
         thumbwheel_sensitivity,
         invert_wheel,
+        wheel_zoom,
         momentum,
         pointer: _,
         shift_bindings,
+        // Changing feedback alone must not cancel a held gesture.
+        gesture_haptics: _,
     } = a;
     *config_key == b.config_key
         && *bindings == b.bindings
@@ -313,6 +320,7 @@ fn same_bindings(a: &DispatchPlan, b: &DispatchPlan) -> bool {
         && *side_gesture_bindings == b.side_gesture_bindings
         && *thumbwheel_sensitivity == b.thumbwheel_sensitivity
         && *invert_wheel == b.invert_wheel
+        && *wheel_zoom == b.wheel_zoom
         && *momentum == b.momentum
         && *shift_bindings == b.shift_bindings
 }
@@ -588,7 +596,12 @@ impl GestureManagerState {
                 let live = self.slots.get(key).and_then(GestureSlot::session);
                 let dispatch_context = dispatch_context_for(&event.session, live);
                 if let Some((session, plan)) = dispatch_context {
-                    self.input_dispatcher.dispatch(session, plan, event.input);
+                    self.input_dispatcher.dispatch(
+                        session,
+                        plan,
+                        event.input,
+                        event.arrived.into_std(),
+                    );
                 } else {
                     self.input_dispatcher.cancel_session(&event.session);
                     debug!(

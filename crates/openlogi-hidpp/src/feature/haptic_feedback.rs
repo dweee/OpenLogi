@@ -54,10 +54,50 @@ bitflags::bitflags! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, IntoPrimitive, TryFromPrimitive)]
 #[repr(u8)]
 pub enum HapticWaveform {
-    /// Confirmation pulse used when an action runs.
+    // Reverse-engineered from Options+ 3.0 waveform IDs and the MX4 mask.
+    // 255 is the no-waveform sentinel, never a playable ID.
+    /// SharpStateChange feedback.
+    SharpStateChange = 0,
+    /// DampStateChange feedback.
     DampStateChange = 1,
-    /// Light boundary pulse used for hover transitions.
+    /// SharpCollision feedback.
+    SharpCollision = 2,
+    /// DampCollision feedback.
+    DampCollision = 3,
+    /// SubtleCollision feedback.
     SubtleCollision = 4,
+    /// HappyAlert feedback.
+    HappyAlert = 5,
+    /// AngryAlert feedback.
+    AngryAlert = 6,
+    /// Completed feedback.
+    Completed = 7,
+    /// Square feedback.
+    Square = 8,
+    /// Wave feedback.
+    Wave = 9,
+    /// Firework feedback.
+    Firework = 10,
+    /// Mad feedback.
+    Mad = 11,
+    /// Knock feedback.
+    Knock = 12,
+    /// Jingle feedback.
+    Jingle = 13,
+    /// Ringing feedback.
+    Ringing = 14,
+    /// SimpleBreathing feedback.
+    SimpleBreathing = 15,
+    /// BoxBreathing feedback.
+    BoxBreathing = 16,
+    /// BellyBreathing feedback.
+    BellyBreathing = 17,
+    /// Timer feedback.
+    Timer = 18,
+    /// StartEndBreathingSignal feedback.
+    StartEndBreathingSignal = 19,
+    /// WhisperCollision feedback.
+    WhisperCollision = 27,
 }
 
 /// Valid device haptic intensity (`0..=100`).
@@ -92,22 +132,16 @@ pub struct HapticConfiguration {
     pub flags: HapticConfigFlags,
     /// Current intensity percentage.
     pub intensity: HapticIntensity,
-    /// Number of discrete levels advertised by the firmware.
-    pub level_count: u8,
-    /// Percentage step between discrete levels.
-    pub level_step: u8,
 }
 
 impl HapticConfiguration {
     fn from_payload(payload: &[u8]) -> Result<Self, Hidpp20Error> {
-        let [flags, intensity, levels, ..] = *payload else {
+        let [flags, intensity, ..] = *payload else {
             return Err(Hidpp20Error::UnsupportedResponse);
         };
         Ok(Self {
             flags: HapticConfigFlags::from_bits_retain(flags),
             intensity: HapticIntensity::new(intensity).ok_or(Hidpp20Error::UnsupportedResponse)?,
-            level_step: levels >> 4,
-            level_count: levels & 0x0f,
         })
     }
 }
@@ -115,10 +149,42 @@ impl HapticConfiguration {
 /// Haptic capabilities reported by the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HapticCapabilities {
-    /// Bytes whose meaning has not yet been verified.
-    pub unknown_prefix: [u8; 4],
+    /// Raw capability flags. Bit 3 advertises waveform information events.
+    pub flags: u8,
+    /// Intensity format selector (0 for continuous, 1 for quarter steps).
+    pub level_format: u8,
+    /// Default intensity, if the reported byte is a percentage.
+    pub default_intensity: Option<HapticIntensity>,
     /// Supported waveform mask.
     pub waveforms: SupportedWaveforms,
+}
+
+impl HapticCapabilities {
+    // Options+ 3.0 parses format and default from function 0. Function 1
+    // carries only flags and intensity, followed by HID report padding.
+    fn from_payload(p: &[u8; 16]) -> Self {
+        Self {
+            flags: p[1],
+            level_format: p[2],
+            default_intensity: HapticIntensity::new(p[3]),
+            waveforms: SupportedWaveforms::from_bits_retain(u32::from_be_bytes([
+                p[4], p[5], p[6], p[7],
+            ])),
+        }
+    }
+
+    /// Whether the device can report waveform events during playback.
+    #[must_use]
+    pub const fn supports_waveform_events(self) -> bool {
+        self.flags & 8 != 0
+    }
+
+    /// Named waveforms advertised by this device, in firmware ID order.
+    pub fn available(self) -> impl Iterator<Item = HapticWaveform> {
+        (0u8..32)
+            .filter_map(|id| HapticWaveform::try_from(id).ok())
+            .filter(move |&waveform| self.waveforms.supports(waveform))
+    }
 }
 
 /// The haptic status the device reports through `getHapticInfo`
@@ -166,16 +232,7 @@ impl HapticFeedbackFeature {
     /// Logi Options+ zero-pads it to eight bytes before decoding, too.
     pub async fn get_capabilities(&self) -> Result<HapticCapabilities, Hidpp20Error> {
         let payload = self.endpoint.call(0, [0; 3]).await?.extend_payload();
-        Ok(HapticCapabilities {
-            unknown_prefix: payload[0..4]
-                .try_into()
-                .map_err(|_| Hidpp20Error::UnsupportedResponse)?,
-            waveforms: SupportedWaveforms::from_bits_retain(u32::from_be_bytes(
-                payload[4..8]
-                    .try_into()
-                    .map_err(|_| Hidpp20Error::UnsupportedResponse)?,
-            )),
-        })
+        Ok(HapticCapabilities::from_payload(&payload))
     }
 
     /// Read the haptic flags and current intensity.
@@ -233,6 +290,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mx4_capabilities_are_independent_of_config_padding() {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&[0, 1, 0, 60, 8, 0, 0x7f, 0xff]);
+        let caps = HapticCapabilities::from_payload(&bytes);
+        assert_eq!(caps.default_intensity.unwrap().get(), 60);
+        assert_eq!(caps.level_format, 0);
+        assert!(!caps.supports_waveform_events());
+        assert!(caps.available().map(u8::from).eq((0..=14).chain([27])));
+        bytes[1] |= 8;
+        bytes[4..8].fill(255);
+        let all = HapticCapabilities::from_payload(&bytes);
+        assert!(all.supports_waveform_events());
+        assert!(all.available().map(u8::from).eq((0..=19).chain([27])));
+        assert!(
+            HapticWaveform::try_from(255u8).is_err(),
+            "no-waveform sentinel"
+        );
+    }
+
+    #[test]
     fn intensity_rejects_values_above_one_hundred() {
         assert_eq!(
             HapticIntensity::new(100).map(HapticIntensity::get),
@@ -278,7 +355,10 @@ mod tests {
             "enabling must leave power save and the unnamed bit in place"
         );
         assert_eq!(config.intensity.get(), 60);
-        assert_eq!((config.level_step, config.level_count), (3, 4));
+        assert_eq!(
+            HapticConfiguration::from_payload(&[0x82, 60]).unwrap(),
+            config
+        );
     }
 
     /// What `set_configuration` returns when the device answers the write
@@ -324,7 +404,7 @@ mod tests {
         assert!(!applied.flags.contains(HapticConfigFlags::ENABLED));
         assert_eq!(applied.flags.bits(), 0x82);
         assert_eq!(applied.intensity.get(), 60);
-        assert_eq!((applied.level_step, applied.level_count), (3, 4));
+
         assert!(matches!(
             set_with_reply([0x83, 101, 0]),
             Err(Hidpp20Error::UnsupportedResponse)

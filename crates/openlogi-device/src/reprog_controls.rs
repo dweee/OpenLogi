@@ -132,6 +132,14 @@ impl CtrlIdInfo {
         self.typed_flags().supports_raw_xy()
     }
 
+    /// Whether the control can report raw XY movement whenever it is
+    /// diverted, not only while held — the bit that, left set, takes the
+    /// pointer with it.
+    #[must_use]
+    pub fn supports_force_raw_xy(self) -> bool {
+        self.typed_flags().supports_force_raw_xy()
+    }
+
     /// Whether the control can report the main wheel's movement while held,
     /// in place of scrolling — required for a wheel-hold button.
     #[must_use]
@@ -215,6 +223,17 @@ impl ReprogControlsV4 {
         change: CidReportingChange,
     ) -> Result<CidReportingChangeEcho, Hidpp20Error> {
         self.inner.set_cid_reporting(ControlId(cid), change).await
+    }
+
+    /// Finish the native write before a capture session can restore this control.
+    pub(crate) async fn repair_reporting(
+        &self,
+        cid: u16,
+        change: CidReportingChange,
+    ) -> Result<CidReportingChangeEcho, Hidpp20Error> {
+        self.inner
+            .set_cid_reporting_write_through(ControlId(cid), change)
+            .await
     }
 
     /// Divert `cid`'s reports to software. Raw XY stays off and remapping is

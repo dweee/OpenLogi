@@ -10,12 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CameraControls, CameraStreamMode, Config, DeviceIdentity, DisableKey, GKeyOwner, GamingKeyMode,
-    LightSettings, Lighting, MomentumScrolling, OnboardMemory, ScrollResolution, SmartShift,
-    ThumbwheelSensitivity,
+    GestureHaptics, LightSettings, Lighting, MomentumScrolling, OnboardMemory, ScrollResolution,
+    SmartShift, ThumbwheelSensitivity, WheelZoom,
 };
 use crate::binding::{
-    Action, ActionRingConfig, ActionRingIcon, ActionRingSize, ActionRingSlot, Binding, ButtonId,
-    GKeyProfile, GamingLayout, KeypadPage, RingAction, default_binding_on,
+    Action, ActionRingConfig, ActionRingSize, Binding, ButtonId, GKeyProfile, GamingLayout,
+    KeypadPage, default_binding_on,
 };
 use crate::hid::{Dpi, PointerSpeed, ReportRate};
 
@@ -77,36 +77,6 @@ impl Config {
             .or_default()
             .action_ring
             .size = size;
-    }
-
-    /// Replace or clear one slot in the default Actions Ring layout.
-    pub fn set_action_ring_slot(
-        &mut self,
-        device_key: &str,
-        slot: ActionRingSlot,
-        action: Option<RingAction>,
-    ) {
-        self.devices
-            .entry(device_key.to_string())
-            .or_default()
-            .action_ring
-            .default
-            .set_action(slot, action);
-    }
-
-    /// Set or restore the action-derived icon for one default ring slot.
-    pub fn set_action_ring_icon(
-        &mut self,
-        device_key: &str,
-        slot: ActionRingSlot,
-        icon: Option<ActionRingIcon>,
-    ) {
-        self.devices
-            .entry(device_key.to_string())
-            .or_default()
-            .action_ring
-            .default
-            .set_icon(slot, icon);
     }
 
     /// The ordered DPI preset list for `device_key`, or an empty `Vec` if the
@@ -457,6 +427,24 @@ impl Config {
             .force_sensing = Some(force);
     }
 
+    /// What `device_key` plays when a gesture swipe runs its action.
+    /// [`GestureHaptics::Off`] for an unconfigured or absent device.
+    #[must_use]
+    pub fn gesture_haptics(&self, device_key: &str) -> GestureHaptics {
+        self.devices
+            .get(device_key)
+            .map_or(GestureHaptics::Off, |d| d.gesture_haptics)
+    }
+
+    /// Set what `device_key` plays when a gesture swipe runs its action. The
+    /// agent reads this on the next `ReloadConfig`.
+    pub fn set_gesture_haptics(&mut self, device_key: &str, haptics: GestureHaptics) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .gesture_haptics = haptics;
+    }
+
     /// Who runs `device_key`'s G1–G5.
     #[must_use]
     pub fn g_key_owner(&self, device_key: &str) -> GKeyOwner {
@@ -568,9 +556,12 @@ impl Config {
         }
         let layout = layout?;
         let customized = |button: &ButtonId, binding: &Binding| {
-            layout.needs_host_mode(*button)
-                && (!matches!(binding, Binding::Single(_))
-                    || binding.click_action() != default_binding_on(Some(layout), *button))
+            let customized = !matches!(binding, Binding::Single(_))
+                || binding.click_action() != default_binding_on(Some(layout), *button);
+            let spy_click = self.app_settings.capture_mouse_events
+                && layout.prefers_spy(*button)
+                && matches!(binding, Binding::Single(_) | Binding::LongPress(_));
+            customized && (layout.needs_host_mode(*button) || spy_click)
         };
         let needs_host = device.report_rate.is_some()
             || self.uses_gshift(device_key)
@@ -746,6 +737,26 @@ impl Config {
     #[must_use]
     pub fn smooth_wheel(&self, device_key: &str) -> bool {
         self.devices.get(device_key).is_some_and(|d| d.smooth_wheel)
+    }
+
+    /// `device_key`'s wheel-zoom settings
+    /// ([`DeviceConfig::wheel_zoom`](super::DeviceConfig::wheel_zoom)); an
+    /// unconfigured device has them off.
+    #[must_use]
+    pub fn wheel_zoom(&self, device_key: &str) -> WheelZoom {
+        self.devices
+            .get(device_key)
+            .and_then(|d| d.wheel_zoom)
+            .unwrap_or_default()
+    }
+
+    /// Store `device_key`'s wheel-zoom settings. The defaults clear the
+    /// entry, so a device that never zooms keeps no table in `config.toml`.
+    pub fn set_wheel_zoom(&mut self, device_key: &str, zoom: WheelZoom) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .wheel_zoom = (zoom != WheelZoom::default()).then_some(zoom);
     }
 
     /// Turn `device_key`'s diverted smooth wheel on or off.

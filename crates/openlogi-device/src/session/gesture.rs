@@ -41,10 +41,11 @@ use crate::SharedChannel;
 use crate::channel::route::DeviceRoute;
 
 pub use super::capture::CaptureHost;
-use super::capture::{ArmedCapture, Liveness, ReportingChangeStream, run_capture};
+use super::capture::{ArmedCapture, Liveness, RepairTarget, ReportingChangeStream, run_capture};
 use accum::CaptureAccum;
+pub(super) use arm::ArmedThumbwheel;
 pub(crate) use arm::enumerate_controls;
-use arm::{ArmedControls, ArmedThumb, ArmedThumbwheel, arm_controls};
+use arm::{ArmedControls, ArmedThumb, arm_controls};
 pub use main_wheel::MainWheelDivert;
 pub(crate) use spy::HostRestore;
 use spy::{ArmedOnboard, SpyEdges};
@@ -205,6 +206,11 @@ pub struct CaptureSpec {
     pub divert_main_wheel: Option<MainWheelDivert>,
     /// G-series host mode or onboard profile.
     pub onboard: Option<OnboardTarget>,
+    /// Hand every other divertable `0x1b04` control back to the firmware while
+    /// arming, to clear what a process that never tore down left diverted. Only
+    /// for a device whose controls no other session diverts: this one cannot
+    /// tell another session's diversion from a leak.
+    pub release_leaks: bool,
 }
 
 /// Capture the controls selected by `spec` on `route` until `host.shutdown`
@@ -404,18 +410,29 @@ impl ArmedCapture for GestureCapture {
         }
     }
 
+    fn captured_thumbwheel(&self) -> Option<(&ArmedThumbwheel, RepairTarget)> {
+        Some((
+            self.armed.thumb.as_ref()?.as_thumbwheel()?,
+            self.armed.repair_target?,
+        ))
+    }
+
     fn reset_input_state(&self) {
         *self.accum.lock().unwrap_or_else(PoisonError::into_inner) = CaptureAccum::default();
-        // A power cycle ends any roll in progress; carrying it over would
+        self.reset_thumbwheel_state();
+        self.spy_edges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .interrupt();
+    }
+
+    fn reset_thumbwheel_state(&self) {
+        // A change to reporting ends any roll in progress; carrying it over would
         // swallow the first tap after the reconnect.
         *self
             .thumb_status
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = RotationStatus::Inactive;
-        self.spy_edges
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .interrupt();
     }
 
     async fn rearm(&self) -> bool {

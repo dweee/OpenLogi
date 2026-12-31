@@ -10,12 +10,12 @@ pub mod hook;
 mod pointer;
 pub mod scroll;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
-use openlogi_core::binding::{Action, Binding, ButtonId, Effect};
+use openlogi_core::binding::{Action, Binding, ButtonId, Effect, GestureDirection};
 use tracing::{debug, info, warn};
 
 use self::button::{
@@ -24,6 +24,7 @@ use self::button::{
 pub(crate) use self::button::{HidppSessionId, PressToken};
 pub(crate) use self::pointer::{FocusBinding, PointerPress, PointerSelection};
 use crate::dpi::DpiBeforeShift;
+use crate::gesture_hint::GestureHoldId;
 use crate::hardware::{
     DeviceAccess, restore_dpi_in_background, step_dpi_in_background,
     toggle_smartshift_in_background, write_pointer_speed_in_background,
@@ -68,10 +69,13 @@ pub enum PageTurn {
 /// on, when the source knows one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionRequest {
-    /// Open the Actions Ring ([`Action::ShowActionsRing`]).
+    /// Open an Actions Ring ([`Action::ShowActionsRing`],
+    /// [`Action::ShowNamedActionsRing`]).
     ShowActionsRing {
         /// The pressing device.
         device_key: Option<String>,
+        /// The named ring to open, or `None` for the device's main ring.
+        ring: Option<String>,
     },
     /// A button whose press opened the Actions Ring was released.
     ActionsRingTriggerReleased,
@@ -90,6 +94,11 @@ pub enum ActionRequest {
         /// The zero-based channel.
         slot: u8,
     },
+    /// Confirm a dispatched swipe on the mouse that produced it.
+    GestureTap {
+        /// The originating mouse, including its receiver slot.
+        route: DeviceRoute,
+    },
     /// A DPI or pointer-speed write an action made to the mouse at `route`
     /// settled. The mouse broadcasts nothing for a host write, so the agent
     /// announces it and clients read the mouse's settings again instead of
@@ -98,6 +107,61 @@ pub enum ActionRequest {
         /// The mouse written.
         route: DeviceRoute,
     },
+    /// A press ran `action`, for the transient action indicator
+    /// ([`crate::action_feedback`]). Sent only for an action that indicator
+    /// would show; the agent decides whether it does.
+    ActionPerformed {
+        /// What ran.
+        action: Action,
+        /// The pressing device, or `None` for the OS input hook's mouse.
+        device_key: Option<String>,
+    },
+    /// A gesture button with `gestures` began `hold`, for the gesture hint
+    /// ([`crate::gesture_hint`]). Sent only for a button with a swipe to
+    /// show; the agent decides whether and when the hint shows.
+    GestureHoldStarted {
+        /// The hold, which [`Self::GestureHoldEnded`] names again.
+        hold: GestureHoldId,
+        /// What each of the button's gestures runs.
+        gestures: BTreeMap<GestureDirection, Action>,
+    },
+    /// `hold` ended: the button was released, a swipe ran, or the press
+    /// was canceled.
+    GestureHoldEnded {
+        /// The hold [`Self::GestureHoldStarted`] began.
+        hold: GestureHoldId,
+    },
+    /// Every press was canceled ([`ActionDispatcher::cancel_all_buttons`]),
+    /// so whatever gesture hint waits or shows belongs to a dead press.
+    GestureHoldsCanceled,
+}
+
+/// Whether running an action tells the action indicator about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feedback {
+    /// A mouse or HID++ control ran it; the agent decides whether it shows.
+    Announce,
+    /// An OS-hook keyboard key ran it.
+    Silent,
+}
+
+/// A held gesture button's claim on the gesture hint. Dropping it ends the
+/// hold, so every way a hold ends (release, a swipe that runs, a canceled or
+/// replaced press) takes its hint down without a path of its own.
+#[derive(Debug)]
+pub(crate) struct GestureHintLease {
+    hold: GestureHoldId,
+    requests: tokio::sync::mpsc::UnboundedSender<ActionRequest>,
+}
+
+impl Drop for GestureHintLease {
+    fn drop(&mut self) {
+        // Non-blocking, so safe on the input-hook thread. An agent that is
+        // gone has no hint to end.
+        let _ = self
+            .requests
+            .send(ActionRequest::GestureHoldEnded { hold: self.hold });
+    }
 }
 
 /// Application identity captured with a physical press and retained through
@@ -167,12 +231,19 @@ enum HeldOutput {
         #[expect(dead_code, reason = "owned only so dropping it releases the button")]
         openlogi_inject::HeldMouseButton,
     ),
+    /// A button bound to a virtual gamepad button holds it for as long as
+    /// it is pressed, so a game reads a held button as held.
+    Gamepad(
+        #[expect(dead_code, reason = "owned only so dropping it releases the button")]
+        openlogi_inject::HeldGamepadButton,
+    ),
 }
 
 /// Whether `action` keeps output down for the length of its press.
 fn holds_output(action: &Action) -> bool {
     action.held_chord().is_some()
         || action.held_modifier().is_some()
+        || action.gamepad_button().is_some()
         || matches!(action.effect(), Effect::Click(_))
 }
 
@@ -184,7 +255,7 @@ impl HeldOutput {
     ) {
         match self {
             Self::Chord(chord) => chord.replace(combo, keys),
-            held @ Self::Mouse(_) => {
+            held @ (Self::Mouse(_) | Self::Gamepad(_)) => {
                 *held = Self::Chord(openlogi_inject::press_hold(combo, keys));
             }
         }
@@ -193,7 +264,7 @@ impl HeldOutput {
     fn replace_modifier(&mut self, mods: openlogi_core::binding::BareModifiers) {
         match self {
             Self::Chord(chord) => chord.replace_modifier(mods),
-            held @ Self::Mouse(_) => {
+            held @ (Self::Mouse(_) | Self::Gamepad(_)) => {
                 *held = Self::Chord(openlogi_inject::press_hold_modifier(mods));
             }
         }
@@ -201,7 +272,8 @@ impl HeldOutput {
 }
 
 impl HeldShortcuts {
-    fn start(&mut self, press: &PressToken, action: &Action) -> bool {
+    /// Hold what `action` holds for `press`, which `device_key` made.
+    fn start(&mut self, press: &PressToken, action: &Action, device_key: Option<&str>) -> bool {
         if let Some(mods) = action.held_modifier() {
             match self.by_press.entry(press.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut held) => {
@@ -223,6 +295,21 @@ impl HeldShortcuts {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(HeldOutput::Chord(openlogi_inject::press_hold(combo, keys)));
                 }
+            }
+            return true;
+        }
+        if let Some(button) = action.gamepad_button() {
+            // Inserting drops what the press held before only after the new
+            // button is down, as a replaced mouse click does.
+            if let Some(held) = openlogi_inject::press_gamepad_hold(device_key, button) {
+                self.by_press
+                    .insert(press.clone(), HeldOutput::Gamepad(held));
+            } else {
+                self.by_press.remove(press);
+                debug!(
+                    button = button.name(),
+                    "no virtual gamepad — gamepad button ignored"
+                );
             }
             return true;
         }
@@ -260,7 +347,14 @@ struct ActionExecutor {
 fn agent_request(action: &Action, device_key: Option<&str>) -> Option<ActionRequest> {
     let device_key = device_key.map(str::to_owned);
     match action {
-        Action::ShowActionsRing => Some(ActionRequest::ShowActionsRing { device_key }),
+        Action::ShowActionsRing => Some(ActionRequest::ShowActionsRing {
+            device_key,
+            ring: None,
+        }),
+        Action::ShowNamedActionsRing(name) => Some(ActionRequest::ShowActionsRing {
+            device_key,
+            ring: Some(name.clone()),
+        }),
         Action::PreviousKeypadPage => Some(ActionRequest::TurnKeypadPage {
             device_key,
             turn: PageTurn::Previous,
@@ -472,16 +566,65 @@ impl ActionExecutor {
         true
     }
 
-    fn dispatch_to(&self, action: &Action, device_key: Option<&str>, target: ActionDispatchTarget) {
+    /// Run `action` for a mouse or HID++ control, telling the action
+    /// indicator it ran ([`ActionRequest::ActionPerformed`]). Returns whether
+    /// it was dispatched: `false` when the press's pointer target no longer
+    /// admits it or the agent runtime is gone.
+    fn dispatch_to(
+        &self,
+        action: &Action,
+        device_key: Option<&str>,
+        target: ActionDispatchTarget,
+    ) -> bool {
+        self.run(action, device_key, target, Feedback::Announce)
+    }
+
+    /// Run `action` for an OS-hook keyboard key, which the action indicator
+    /// never shows: a keyboard's keys already say what they do.
+    fn dispatch_key_to(&self, action: &Action, target: ActionDispatchTarget) -> bool {
+        self.run(action, None, target, Feedback::Silent)
+    }
+
+    /// Run `action` from the control that `control` names: a key goes
+    /// through [`Self::dispatch_key_to`], anything else through
+    /// [`Self::dispatch_to`].
+    fn dispatch_for(
+        &self,
+        control: &PressControl,
+        action: &Action,
+        device_key: Option<&str>,
+        target: ActionDispatchTarget,
+    ) -> bool {
+        match control {
+            PressControl::Key(_) => self.dispatch_key_to(action, target),
+            PressControl::Button(_) => self.dispatch_to(action, device_key, target),
+        }
+    }
+
+    fn run(
+        &self,
+        action: &Action,
+        device_key: Option<&str>,
+        target: ActionDispatchTarget,
+        feedback: Feedback,
+    ) -> bool {
         if let Some(request) = agent_request(action, device_key) {
             if self.requests.send(request).is_err() {
                 warn!(action = %action.label(), "agent runtime unavailable — request ignored");
+                return false;
             }
-            return;
+            return true;
         }
         let Some(target) = target.resolve(action) else {
-            return;
+            return false;
         };
+        if feedback == Feedback::Announce && crate::action_feedback::presentation(action).is_some()
+        {
+            let _ = self.requests.send(ActionRequest::ActionPerformed {
+                action: action.clone(),
+                device_key: device_key.map(str::to_owned),
+            });
+        }
 
         let next = match action {
             Action::CycleDpiPresets => {
@@ -494,7 +637,7 @@ impl ActionExecutor {
                 // saved by an older panel or by hand, and the mouse would
                 // refuse those DPI writes.
                 if self.toggle_precision_mode(device_key, PrecisionPress::DpiButton) {
-                    return;
+                    return true;
                 }
                 match self.dpi_cycle.write() {
                     Ok(mut guard) => guard.state_for(device_key).and_then(DpiCycleState::cycle),
@@ -506,7 +649,7 @@ impl ActionExecutor {
             }
             Action::NextDpiPreset | Action::PreviousDpiPreset => {
                 if self.step_dpi_from_reading(device_key, action) {
-                    return;
+                    return true;
                 }
                 self.step_dpi(device_key, action)
             }
@@ -531,13 +674,13 @@ impl ActionExecutor {
                 } else {
                     debug!("no target device — SmartShift toggle skipped");
                 }
-                return;
+                return true;
             }
             Action::TogglePrecisionMode => {
                 if !self.toggle_precision_mode(device_key, PrecisionPress::Assigned) {
                     debug!("no online mouse with pointer scaling — precision toggle skipped");
                 }
-                return;
+                return true;
             }
             // Browser navigation uses Safari's captured Accessibility target
             // or, elsewhere, the platform shortcut (on macOS pressed as the
@@ -567,6 +710,7 @@ impl ActionExecutor {
             }
         };
         self.write_dpi_action(action, next);
+        true
     }
 
     /// Write the DPI a preset action picked, `next`; `None` when it had no
@@ -754,17 +898,22 @@ impl ButtonEventHandler {
                     if press.captured_by_os_hook() {
                         log_bound_action(press.control(), action);
                     }
-                    if matches!(action, Action::ShowActionsRing) {
+                    if matches!(
+                        action,
+                        Action::ShowActionsRing | Action::ShowNamedActionsRing(_)
+                    ) {
                         self.ring_triggers.insert(press.token().clone());
                     }
-                    self.start_action(press.token(), action, press.device_key(), press.target());
+                    let key = press.device_key();
+                    self.start_action(press.token(), action, key, press.target(), None);
                 }
             }
-            ButtonRuntimeEvent::Triggered { press, action } => {
+            ButtonRuntimeEvent::Triggered { press, action, tap } => {
                 if press.captured_by_os_hook() {
                     log_bound_action(press.control(), &action);
                 }
-                self.start_action(press.token(), &action, press.device_key(), press.target());
+                let key = press.device_key();
+                self.start_action(press.token(), &action, key, press.target(), tap);
             }
             ButtonRuntimeEvent::Ended { press, reason } => {
                 self.held.end(press.token());
@@ -801,16 +950,25 @@ impl ButtonEventHandler {
         action: &Action,
         device_key: Option<&str>,
         target: ActionDispatchTarget,
+        tap: Option<DeviceRoute>,
     ) {
         if holds_output(action) && target.resolve(action).is_none() {
             return;
         }
         if matches!(action, Action::DpiShift) {
             self.held_dpi.start(&self.executor, press, device_key);
+        } else if !self.held.start(press, action, device_key)
+            && !self
+                .executor
+                .dispatch_for(press.control(), action, device_key, target)
+        {
             return;
         }
-        if !self.held.start(press, action) {
-            self.executor.dispatch_to(action, device_key, target);
+        if let Some(route) = tap {
+            let _ = self
+                .executor
+                .requests
+                .send(ActionRequest::GestureTap { route });
         }
     }
 }
@@ -867,6 +1025,9 @@ impl ActionRuntime {
     /// Reject new button input, emit terminal cancellation, and join the worker.
     pub fn shutdown(&mut self) {
         let _ = self.buttons.shutdown();
+        // After the dispatcher: a macro plays on its own thread and may be
+        // holding keys down.
+        openlogi_inject::stop_macros();
     }
 }
 
@@ -934,9 +1095,37 @@ impl ActionDispatcher {
         self.buttons.try_hook_key_up(keycode)
     }
 
+    /// Tell the agent a gesture button with `gestures` is held, so it can show
+    /// the gesture hint. Answers the hint's lease, which ends the hold when
+    /// dropped, or `None` when the button has no swipe to show. Never blocks
+    /// the input callback.
+    pub(crate) fn start_gesture_hold(
+        &self,
+        gestures: &BTreeMap<GestureDirection, Action>,
+    ) -> Option<GestureHintLease> {
+        if !crate::gesture_hint::has_swipes(gestures) {
+            return None;
+        }
+        let hold = GestureHoldId::next();
+        let requests = self.executor.requests.clone();
+        requests
+            .send(ActionRequest::GestureHoldStarted {
+                hold,
+                gestures: gestures.clone(),
+            })
+            .ok()
+            .map(|()| GestureHintLease { hold, requests })
+    }
+
     /// Execute a semantic gesture action only if its exact press is still live.
-    pub(crate) fn try_dispatch_while_pressed(&self, press: &PressToken, action: &Action) -> bool {
-        self.buttons.try_trigger_while_pressed(press, action)
+    /// The worker requests `tap` only after it accepts the action.
+    pub(crate) fn try_dispatch_while_pressed(
+        &self,
+        press: &PressToken,
+        action: &Action,
+        tap: Option<DeviceRoute>,
+    ) -> bool {
+        self.buttons.try_trigger_while_pressed(press, action, tap)
     }
 
     /// Record that the wheel moved while `press` was down, so a wheel-hold
@@ -1012,6 +1201,13 @@ impl ActionDispatcher {
     /// generation are ignored even if they arrive after this call's wake-up.
     pub fn cancel_all_buttons(&self) {
         self.buttons.invalidate_all();
+        // A canceled gesture press keeps its hint lease until its release
+        // arrives; end the hint now, so one begun under the old bindings or
+        // settings never shows. An agent that is gone has no hint to end.
+        let _ = self
+            .executor
+            .requests
+            .send(ActionRequest::GestureHoldsCanceled);
     }
 
     /// End only pointer-scoped presses when the hovered window changes.
@@ -1118,7 +1314,7 @@ fn dispatch_browser_navigation(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use openlogi_core::binding::MouseButton;
+    use openlogi_core::binding::{GamepadButton, MouseButton};
 
     use super::*;
 
@@ -1292,7 +1488,8 @@ mod tests {
         assert_eq!(
             ring_rx.try_recv(),
             Ok(ActionRequest::ShowActionsRing {
-                device_key: Some("mouse".to_owned())
+                device_key: Some("mouse".to_owned()),
+                ring: None,
             })
         );
     }
@@ -1319,7 +1516,10 @@ mod tests {
         .expect("the button worker must start");
         let buttons = runtime.dispatcher().buttons;
         let ring = Binding::Single(Action::ShowActionsRing);
-        let opened = ActionRequest::ShowActionsRing { device_key: None };
+        let opened = ActionRequest::ShowActionsRing {
+            device_key: None,
+            ring: None,
+        };
 
         buttons
             .try_hook_down(ButtonId::MiddleClick, Some(&ring))
@@ -1341,6 +1541,20 @@ mod tests {
             received.try_recv().is_err(),
             "a canceled trigger must not report a release"
         );
+    }
+
+    #[test]
+    fn a_gamepad_button_without_a_pad_holds_nothing() {
+        let press = PressToken::hook_for_test(1, ButtonId::Forward);
+        let mut held = HeldShortcuts::default();
+
+        assert!(held.start(
+            &press,
+            &Action::GamepadButton(GamepadButton::B),
+            Some("mx4")
+        ));
+        assert!(held.by_press.is_empty());
+        held.end(&press);
     }
 
     /// Page actions go to the agent, keyed by the pressing keypad, and — like
@@ -1389,7 +1603,7 @@ mod tests {
         let press = PressToken::hook_for_test(1, ButtonId::Back);
         let mut held = HeldShortcuts::default();
 
-        assert!(!held.start(&press, &Action::Copy));
+        assert!(!held.start(&press, &Action::Copy, None));
         held.end(&press);
     }
 
@@ -1400,8 +1614,8 @@ mod tests {
         let forward = PressToken::hook_for_test(1, ButtonId::Forward);
         let wheel = PressToken::hook_for_test(2, ButtonId::MiddleClick);
 
-        assert!(held.start(&forward, &Action::MiddleClick));
-        assert!(held.start(&wheel, &Action::MiddleClick));
+        assert!(held.start(&forward, &Action::MiddleClick, None));
+        assert!(held.start(&wheel, &Action::MiddleClick, None));
         assert_eq!(
             recorder.edges(),
             vec![openlogi_inject::MouseEdge::Down(MouseButton::Middle)]
@@ -1428,8 +1642,8 @@ mod tests {
         let mut held = HeldShortcuts::default();
         let press = PressToken::hook_for_test(1, ButtonId::Forward);
 
-        assert!(held.start(&press, &Action::MiddleClick));
-        assert!(held.start(&press, &Action::LeftClick));
+        assert!(held.start(&press, &Action::MiddleClick, None));
+        assert!(held.start(&press, &Action::LeftClick, None));
 
         assert_eq!(
             recorder.edges(),
@@ -1459,11 +1673,11 @@ mod tests {
         let press = PressToken::hook_for_test(1, ButtonId::Forward);
         let mut held = HeldShortcuts::default();
 
-        assert!(held.start(&press, &Action::MiddleClick));
+        assert!(held.start(&press, &Action::MiddleClick, None));
         held.end(&press);
         {
             let mut canceled = HeldShortcuts::default();
-            assert!(canceled.start(&press, &Action::MiddleClick));
+            assert!(canceled.start(&press, &Action::MiddleClick, None));
         }
 
         assert_eq!(
@@ -1485,7 +1699,7 @@ mod tests {
         let press = PressToken::hook_for_test(1, ButtonId::Forward);
         let mut held = HeldShortcuts::default();
 
-        assert!(!held.start(&press, &Action::MiddleClick));
+        assert!(!held.start(&press, &Action::MiddleClick, None));
         held.end(&press);
     }
 
@@ -1533,14 +1747,89 @@ mod tests {
     }
 
     /// The next request the executor hands the agent, once a background
-    /// write settled.
+    /// write settled. The action indicator's [`ActionRequest::ActionPerformed`]
+    /// goes out at dispatch, before any write, and is not what these wait for.
     async fn next_request(
         received: &mut tokio::sync::mpsc::UnboundedReceiver<ActionRequest>,
     ) -> ActionRequest {
-        tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
-            .await
-            .expect("the write settles")
-            .expect("the executor still holds its sender")
+        loop {
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+                .await
+                .expect("the write settles")
+                .expect("the executor still holds its sender");
+            if !matches!(request, ActionRequest::ActionPerformed { .. }) {
+                return request;
+            }
+        }
+    }
+
+    /// An action worth showing tells the agent it ran, with the pressing
+    /// device, before anything it writes settles.
+    #[tokio::test]
+    async fn a_dispatched_action_is_announced_for_the_indicator() {
+        let (executor, mut received, _route) =
+            answered_dpi_executor(Some(Dpi::new(400)), || true).await;
+
+        executor.dispatch(&Action::CycleDpiPresets, Some("mouse"));
+
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+                .await
+                .expect("the dispatch announces the action"),
+            Some(ActionRequest::ActionPerformed {
+                action: Action::CycleDpiPresets,
+                device_key: Some("mouse".to_owned()),
+            })
+        );
+    }
+
+    /// A key the OS hook remapped is a keyboard's, which the action indicator
+    /// leaves alone; the same action from a button is announced. Cycle DPI
+    /// Presets with no DPI mouse writes nothing, so the test sends no input.
+    #[test]
+    fn a_hook_keys_action_is_not_announced() {
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let executor = ActionExecutor {
+            requests,
+            ..executor_with(Arc::default())
+        };
+        for control in [
+            PressControl::Key(0x7a),
+            PressControl::Button(ButtonId::Back),
+        ] {
+            executor.dispatch_for(
+                &control,
+                &Action::CycleDpiPresets,
+                None,
+                ActionDispatchTarget::Keyboard,
+            );
+        }
+        let announced = std::iter::from_fn(|| received.try_recv().ok())
+            .filter(|request| matches!(request, ActionRequest::ActionPerformed { .. }))
+            .count();
+        assert_eq!(announced, 1, "only the button's action shows");
+    }
+
+    /// Canceling every press ends the gesture hint with them.
+    #[test]
+    fn canceling_every_press_cancels_the_gesture_hint() {
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let executor = executor_with(Arc::default());
+        let mut runtime = ActionRuntime::new(
+            executor.dpi_cycle,
+            executor.pointer_speeds,
+            executor.access,
+            requests,
+        )
+        .expect("the button worker starts");
+        let dispatcher = runtime.dispatcher();
+        dispatcher.cancel_all_buttons();
+        runtime.shutdown();
+        assert!(
+            std::iter::from_fn(|| received.try_recv().ok())
+                .any(|request| request == ActionRequest::GestureHoldsCanceled),
+            "the agent hears that every hold ended"
+        );
     }
 
     /// The mouse broadcasts nothing for a DPI a preset action writes, so

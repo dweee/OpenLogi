@@ -22,6 +22,9 @@ pub(crate) struct RingPlacement {
     dpi: u32,
     /// The ring window's side, in logical pixels.
     edge: Pixels,
+    /// From the ring's outer edge to the window's edge: room for a hovered
+    /// slot's label, which may leave the monitor.
+    margin: Pixels,
 }
 
 impl RingPlacement {
@@ -59,17 +62,23 @@ impl RingPlacement {
         reason = "a ring window of a few hundred DIP scaled by a native display DPI fits in screen-sized i32 pixels"
     )]
     fn bounds(&self, dpi: u32) -> Bounds<DevicePixels> {
-        let edge =
-            DevicePixels((f64::from(self.edge.as_f32()) * f64::from(dpi) / 96.0).round() as i32);
+        let scaled = |logical: Pixels| {
+            DevicePixels((f64::from(logical.as_f32()) * f64::from(dpi) / 96.0).round() as i32)
+        };
+        let edge = scaled(self.edge);
+        let margin = scaled(self.margin);
         let half = DevicePixels(edge.0 / 2);
         let desired = self.cursor - point(half, half);
-        // If the display is smaller than the ring, anchor to its top-left
-        // rather than inverting the clamp range or changing the ring's scale.
+        // The ring itself stays on the monitor; only a hovered slot's label may
+        // leave it. If the display is smaller than the ring, anchor to its
+        // top-left rather than inverting the clamp range or changing the ring's
+        // scale.
+        let origin = self.display.origin - point(margin, margin);
         let max = point(
-            (self.display.right() - edge).max(self.display.left()),
-            (self.display.bottom() - edge).max(self.display.top()),
+            (self.display.right() - edge + margin).max(origin.x),
+            (self.display.bottom() - edge + margin).max(origin.y),
         );
-        Bounds::new(desired.clamp(&self.display.origin, &max), size(edge, edge))
+        Bounds::new(desired.clamp(&origin, &max), size(edge, edge))
     }
 }
 
@@ -126,6 +135,75 @@ impl NoticePlacement {
     }
 }
 
+/// How far a window placed at the pointer sits from the cursor's hotspot, in
+/// logical pixels: clear of the cursor glyph, close enough to read as its.
+pub(crate) const POINTER_GAP: f32 = 24.0;
+
+/// One native cursor/monitor snapshot for a small window that sits at the
+/// pointer, kept through bootstrap-window creation.
+pub(crate) struct PointerPlacement {
+    display_id: DisplayId,
+    cursor: Point<DevicePixels>,
+    display: Bounds<DevicePixels>,
+    /// The selected monitor's effective DPI, as for the ring.
+    dpi: u32,
+    /// The window's size in logical pixels.
+    size: Size<Pixels>,
+    /// Where the window sits relative to the cursor.
+    anchor: crate::platform::PointerAnchor,
+    /// The window's own options, before placement fills its bounds.
+    base: Option<WindowOptions>,
+}
+
+impl PointerPlacement {
+    /// The window, opened as the same 1px bootstrap as the ring.
+    pub(crate) fn openings(&mut self) -> Vec<WindowOptions> {
+        let Some(base) = self.base.take() else {
+            return Vec::new();
+        };
+        vec![WindowOptions {
+            display_id: Some(self.display_id),
+            window_bounds: Some(WindowBounds::Windowed(bootstrap_bounds(
+                self.display,
+                self.dpi,
+            ))),
+            show: true,
+            ..base
+        }]
+    }
+
+    /// Placed at the cursor as its anchor says (above it, or below it when
+    /// there is no room above; or centred on it), and kept on the cursor's
+    /// monitor.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "indicator dimensions scaled by a native display DPI fit in screen-sized i32 pixels"
+    )]
+    fn bounds(&self, dpi: u32) -> Bounds<DevicePixels> {
+        let scaled = |logical: f32| {
+            DevicePixels((f64::from(logical) * f64::from(dpi) / 96.0).round() as i32)
+        };
+        let width = scaled(self.size.width.as_f32());
+        let height = scaled(self.size.height.as_f32());
+        let gap = scaled(POINTER_GAP);
+        let above = self.cursor.y - gap - height;
+        let top = match self.anchor {
+            crate::platform::PointerAnchor::Centred => self.cursor.y - DevicePixels(height.0 / 2),
+            crate::platform::PointerAnchor::Above if above >= self.display.top() => above,
+            crate::platform::PointerAnchor::Above => self.cursor.y + gap,
+        };
+        let desired = point(self.cursor.x - DevicePixels(width.0 / 2), top);
+        let max = point(
+            (self.display.right() - width).max(self.display.left()),
+            (self.display.bottom() - height).max(self.display.top()),
+        );
+        Bounds::new(
+            desired.clamp(&self.display.origin, &max),
+            size(width, height),
+        )
+    }
+}
+
 /// The 1px bootstrap at the monitor's centre, in its logical pixels.
 ///
 /// GPUI validates requested bounds by scaling their centre with the requested
@@ -161,6 +239,8 @@ mod tests {
             ),
             dpi: 96,
             edge: gpui::px(360.0),
+            // The medium ring's label margin: (360 - 2 * (76 + 25)) / 2.
+            margin: gpui::px(79.0),
         }
     }
 
@@ -207,7 +287,9 @@ mod tests {
         );
         assert_bootstrap_on_display(&placement);
         let bounds = placement.bounds(192);
-        assert_eq!(bounds.origin, point(DevicePixels(1920), DevicePixels(440)));
+        // The ring itself lands on the 200% monitor; its label margin may
+        // leave it: 1920 - 158 = 1762.
+        assert_eq!(bounds.origin, point(DevicePixels(1762), DevicePixels(440)));
         assert_eq!(bounds.size, size(DevicePixels(720), DevicePixels(720)));
     }
 
@@ -254,15 +336,17 @@ mod tests {
 
     #[test]
     fn monitor_seams_and_outer_edges_clamp_on_the_selected_side() {
+        // The ring's outer edge clamps at the seam; its label margin (79
+        // logical px, scaled by the monitor) may cross it.
         for (cursor, rect, dpi, origin) in [
-            ((1919, 600), (0, 0, 1920, 1080), 96, (1560, 420)),
-            ((1920, 600), (1920, 0, 4480, 1440), 192, (1920, 240)),
-            ((4479, 1439), (1920, 0, 4480, 1440), 192, (3760, 720)),
-            ((-1, 600), (-2560, -200, 0, 1240), 144, (-540, 330)),
-            ((0, 600), (0, 0, 1920, 1080), 96, (0, 420)),
-            ((600, -1), (-640, -1440, 1920, 0), 120, (375, -450)),
-            ((600, 0), (0, 0, 1920, 1080), 96, (420, 0)),
-            ((-640, -1440), (-640, -1440, 1920, 0), 120, (-640, -1440)),
+            ((1919, 600), (0, 0, 1920, 1080), 96, (1639, 420)),
+            ((1920, 600), (1920, 0, 4480, 1440), 192, (1762, 240)),
+            ((4479, 1439), (1920, 0, 4480, 1440), 192, (3918, 878)),
+            ((-1, 600), (-2560, -200, 0, 1240), 144, (-421, 330)),
+            ((0, 600), (0, 0, 1920, 1080), 96, (-79, 420)),
+            ((600, -1), (-640, -1440, 1920, 0), 120, (375, -351)),
+            ((600, 0), (0, 0, 1920, 1080), 96, (420, -79)),
+            ((-640, -1440), (-640, -1440, 1920, 0), 120, (-739, -1539)),
         ] {
             let bounds = placement(cursor, rect).bounds(dpi);
             assert_eq!(
@@ -275,7 +359,9 @@ mod tests {
     #[test]
     fn undersized_display_keeps_a_valid_clamp_range() {
         let bounds = placement((-100, -50), (-200, -100, 0, 0)).bounds(192);
-        assert_eq!(bounds.origin, point(DevicePixels(-200), DevicePixels(-100)));
+        // The ring is larger than the display; the widened range still clamps
+        // to its top-left corner rather than inverting.
+        assert_eq!(bounds.origin, point(DevicePixels(-358), DevicePixels(-258)));
         assert_eq!(bounds.size, size(DevicePixels(720), DevicePixels(720)));
     }
 
@@ -299,6 +385,63 @@ mod tests {
             // One card: 344×88 logical pixels.
             size: stack_size(1),
         }
+    }
+
+    fn at_pointer(cursor: (i32, i32), anchor: crate::platform::PointerAnchor) -> PointerPlacement {
+        PointerPlacement {
+            display_id: DisplayId::from(7),
+            cursor: point(DevicePixels(cursor.0), DevicePixels(cursor.1)),
+            display: rect_bounds((0, 0, 1920, 1080)),
+            dpi: 96,
+            size: Size::new(gpui::px(600.0), gpui::px(200.0)),
+            anchor,
+            base: None,
+        }
+    }
+
+    #[test]
+    fn a_centred_window_puts_its_middle_on_the_pointer_and_stays_on_screen() {
+        use crate::platform::PointerAnchor::{Above, Centred};
+        let centred = at_pointer((960, 540), Centred).bounds(96);
+        assert_eq!(centred.origin, point(DevicePixels(660), DevicePixels(440)));
+        // Above: clear of the cursor by the gap.
+        let above = at_pointer((960, 540), Above).bounds(96);
+        assert_eq!(above.origin, point(DevicePixels(660), DevicePixels(316)));
+        // Near the top-left corner the centred window is kept on screen.
+        let cornered = at_pointer((20, 20), Centred).bounds(96);
+        assert_eq!(cornered.origin, point(DevicePixels(0), DevicePixels(0)));
+        // At 200% it doubles and stays centred.
+        let scaled = at_pointer((960, 540), Centred).bounds(192);
+        assert_eq!(scaled.size, size(DevicePixels(1200), DevicePixels(400)));
+        assert_eq!(scaled.origin, point(DevicePixels(360), DevicePixels(340)));
+    }
+
+    #[test]
+    fn a_pointer_window_opens_as_a_bootstrap_on_its_monitor() {
+        let mut placement = PointerPlacement {
+            base: Some(WindowOptions::default()),
+            ..at_pointer((960, 540), crate::platform::PointerAnchor::Centred)
+        };
+        let options = placement
+            .openings()
+            .into_iter()
+            .next()
+            .expect("a Windows pointer window opens one window");
+        assert_eq!(options.display_id, Some(DisplayId::from(7)));
+        assert!(
+            options.show,
+            "GPUI only applies DWM transparency to a window created visible"
+        );
+        let Some(WindowBounds::Windowed(bounds)) = options.window_bounds else {
+            panic!("the pointer window must request windowed bootstrap bounds");
+        };
+        let device = bounds.to_device_pixels(scale_factor(96));
+        assert!(placement.display.contains(&device.center()));
+        assert_eq!(device.size, size(DevicePixels(1), DevicePixels(1)));
+        assert!(
+            placement.openings().is_empty(),
+            "openings drains the base options once"
+        );
     }
 
     #[test]

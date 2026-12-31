@@ -13,16 +13,18 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use openlogi_core::app::ForegroundApp;
-use openlogi_core::binding::{ActionRingIcon, ActionRingSize, ActionRingSlot};
+use openlogi_core::binding::{
+    ActionRingIcon, ActionRingPath, ActionRingSize, GestureDirection, LabelTemplate,
+};
 use openlogi_core::config::{ConfigRevision, FlowPeerName, FlowPublicKey, Lighting};
 use openlogi_core::device::{
     BatteryInfo, ChangedOnLight, DeviceInventory, DeviceKind, LightState, LockKey, StandaloneDevice,
 };
 use openlogi_core::hid::{
     BacklightChange, BacklightState, DeviceRoute, DisableKeysMask, DisableKeysState, Dpi, DpiInfo,
-    EasySwitchHosts, FnLockState, ForceSensingInfo, LightCommand, OnboardState, PairingError,
-    PasskeyMethod, PointerSpeed, ReceiverSelector, ReportRate, ReportRateInfo, ScrollWheelMode,
-    SidetoneLevel, SmartShiftStatus, WriteError,
+    EasySwitchHosts, FnLockState, ForceSensingInfo, HapticPulse, LightCommand, OnboardState,
+    PairingError, PasskeyMethod, PointerSpeed, ReceiverSelector, ReportRate, ReportRateInfo,
+    ScrollWheelMode, SidetoneLevel, SmartShiftStatus, WriteError,
 };
 use serde::{Deserialize, Serialize};
 pub use succession::Identity;
@@ -194,7 +196,34 @@ pub use succession::Identity;
 ///      and `ActionRingIcon::{Channel1, Channel2, Channel3}` appended after
 ///      them — a device's move to another Easy-Switch channel, bound to a
 ///      button or an Actions Ring slot.
-pub const PROTOCOL_VERSION: u32 = 46;
+/// v47: `Action::GamepadButton` appended, carrying a
+///      [`GamepadButton`](openlogi_core::binding::GamepadButton) — a button
+///      held on OpenLogi's virtual gamepad for the length of the press.
+///      `AgentStatus::virtual_gamepads` appended — the mice whose virtual
+///      gamepad the agent created. `Agent::play_haptic` and [`HapticPulse`]
+///      appended — any client asks the agent to play one `0x19b0` waveform on
+///      a device, and hears how it went. `Action::Macro` appended — a timed
+///      keyboard macro, sent as its source text. `ButtonId::{WheelScrollUp,
+///      WheelScrollDown}` appended — one notch of the main wheel as a bindable
+///      control. `Action::SavedMacro` appended after `Action::Macro` — a macro
+///      from the config's `[macros]` library, sent as its name. `Agent::notify_haptic`
+///      appended for bounded feedback from local clients.
+///      `Action::CustomShortcut` carries a `CustomShortcut` (the chord plus
+///      an optional user-chosen name) instead of a bare `KeyCombo`.
+///      `Agent::observe_action_feedback` and [`ActionFeedbackObservation`]
+///      appended — the transient indicator of the action a button or gesture
+///      just ran. `Agent::observe_gesture_hint`, [`GestureHintObservation`]
+///      and [`GestureHint`] appended after them — the gestures of a held
+///      gesture button, shown around the pointer. [`ActionRingPresentation`]
+///      gains `template`, so a label with an argument reads in the user's
+///      language. An Actions Ring holds any number of items and folders:
+///      [`ActionRingInvocation::items`] replaces the eight named slots, and
+///      `action_ring_hover`/`action_ring_activate` address an item by its
+///      [`ActionRingPath`]. `Action::ShowNamedActionsRing` appended.
+///      `Agent::action_ring_adjust` appended for wheel steps on a live ring.
+/// v48: `FlowStatus::edge_off` and [`FlowEdgeOff`] appended — why moving the
+///      pointer off a screen edge cannot switch from this computer.
+pub const PROTOCOL_VERSION: u32 = 48;
 
 /// Environment variable through which the agent hands a supervised helper the
 /// run token it will serve, so the helper knows which agent it belongs to
@@ -292,6 +321,10 @@ pub struct AgentStatus {
     pub secure_input: SecureInput,
     /// See [`VirtualKeyboardStatus`].
     pub virtual_keyboard: VirtualKeyboardStatus,
+    /// The config keys of the mice whose virtual gamepad is present, in
+    /// order. A mouse whose gamepad the config switches on but the agent
+    /// could not create is missing from it.
+    pub virtual_gamepads: Vec<String>,
 }
 
 impl AgentStatus {
@@ -377,6 +410,26 @@ pub struct FlowStatus {
     /// enabled. `None` while pairing is closed: never started, stopped,
     /// expired, or lost with an agent restart. See [`FlowPairingPhase`].
     pub pairing: Option<FlowPairingPhase>,
+    /// Why moving the pointer off a screen edge cannot switch from this
+    /// computer, or `None` while nothing is known to stop it. Other computers
+    /// can switch to this one either way. See [`FlowEdgeOff`].
+    pub edge_off: Option<FlowEdgeOff>,
+}
+
+/// Why moving the pointer off a screen edge cannot switch from this computer.
+///
+/// Append new variants only: the enum crosses the bincode IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowEdgeOff {
+    /// The session does not let OpenLogi read the pointer: a Wayland
+    /// session, or no display.
+    NoPointer,
+    /// `capture_mouse_events = false` keeps the OS mouse hook off, so
+    /// pointer motion never reaches Flow.
+    MouseCaptureOff,
+    /// The OS mouse hook is not running: Accessibility is not granted on
+    /// macOS, or the hook could not start.
+    NoMouseHook,
 }
 
 /// One configured Flow peer and the state of its session.
@@ -821,6 +874,75 @@ pub struct ActionRingPresentation {
     pub literal: bool,
     /// Fully resolved icon; the overlay does not need the executable action.
     pub icon: ActionRingIcon,
+    /// `label` as a catalog template, so it reads in the overlay's language
+    /// (`DPI Preset 2`, `Open Safari`); `None` when `label` is `literal` or
+    /// a chord, which read the same everywhere.
+    pub template: Option<LabelTemplate>,
+}
+
+impl ActionRingInvocation {
+    /// The items of the level `folder` opens: the top level for an empty
+    /// path. `None` when `folder` names no folder.
+    #[must_use]
+    pub fn level(&self, folder: &[u16]) -> Option<&[ActionRingNode]> {
+        let mut items: &[ActionRingNode] = &self.items;
+        for index in folder {
+            items = items.get(usize::from(*index))?.children.as_deref()?;
+        }
+        Some(items)
+    }
+
+    /// The item at `path`, or `None` when nothing is there.
+    #[must_use]
+    pub fn node(&self, path: &[u16]) -> Option<&ActionRingNode> {
+        let (last, folder) = path.split_last()?;
+        self.level(folder)?.get(usize::from(*last))
+    }
+
+    /// The most items any one level holds, which sizes the ring.
+    #[must_use]
+    pub fn widest_level(&self) -> usize {
+        fn widest(items: &[ActionRingNode]) -> usize {
+            items
+                .iter()
+                .filter_map(|node| node.children.as_deref())
+                .map(widest)
+                .fold(items.len(), usize::max)
+        }
+        widest(&self.items)
+    }
+}
+
+impl ActionRingPresentation {
+    /// The text to paint: a literal label verbatim, else the template in the
+    /// caller's language, where `translate` gives a catalog key's text, else
+    /// the label as sent (a chord such as `Ctrl+Shift+Space`).
+    #[must_use]
+    pub fn text(&self, translate: impl FnOnce(&str) -> String) -> String {
+        match &self.template {
+            Some(template) if !self.literal => template.render(translate),
+            _ => self.label.clone(),
+        }
+    }
+}
+
+/// One item of a showing Actions Ring, as the overlay draws it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRingNode {
+    /// Its name and built-in icon.
+    pub presentation: ActionRingPresentation,
+    /// A picture file the user chose, drawn in place of the icon.
+    pub image: Option<String>,
+    /// The items a folder opens, or `None` for an item that runs an action.
+    pub children: Option<Vec<ActionRingNode>>,
+}
+
+impl ActionRingNode {
+    /// Whether this item opens a folder.
+    #[must_use]
+    pub const fn is_folder(&self) -> bool {
+        self.children.is_some()
+    }
 }
 
 /// One request for the overlay helper to display an Actions Ring.
@@ -828,9 +950,10 @@ pub struct ActionRingPresentation {
 pub struct ActionRingInvocation {
     /// Opaque session identity used by hover/activate/cancel commands.
     pub session_id: u64,
-    /// Read-only presentation snapshots. Executable actions never cross into
-    /// the overlay helper and remain in the agent-owned session.
-    pub slots: BTreeMap<ActionRingSlot, ActionRingPresentation>,
+    /// Read-only presentation snapshots of the top-level items, clockwise
+    /// from twelve o'clock. Executable actions never cross into the overlay
+    /// helper and remain in the agent-owned session.
+    pub items: Vec<ActionRingNode>,
     /// Configured UI locale, or `None` to follow the overlay host's system locale.
     pub language: Option<String>,
     /// How large the overlay draws this ring.
@@ -877,6 +1000,50 @@ pub struct LockKeyObservation {
     /// The change to show, or `None` for none — which is also how the
     /// indicator ends.
     pub shown: Option<LockKeyChange>,
+    /// Configured UI locale, or `None` to follow the overlay host's system
+    /// locale.
+    pub language: Option<String>,
+}
+
+/// The transient action indicator: what a mouse button or gesture just ran,
+/// or none once the indicator's time is up.
+///
+/// Its own cell, as [`LockKeyObservation`] is. The agent owns how long the
+/// indicator shows, which the user sets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionFeedbackObservation {
+    /// See [`Generation`]. Pass it back to the next
+    /// [`Agent::observe_action_feedback`].
+    pub generation: Generation,
+    /// The action to show, as the Actions Ring presents a slot, or `None` for
+    /// none — which is also how the indicator ends.
+    pub shown: Option<ActionRingPresentation>,
+    /// Configured UI locale, or `None` to follow the overlay host's system
+    /// locale.
+    pub language: Option<String>,
+}
+
+/// What a held gesture button can do: each gesture's action, as the Actions
+/// Ring presents a slot. A direction with no action is left out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GestureHint {
+    /// The action each gesture runs. [`GestureDirection::Click`] is the
+    /// action a release without a swipe runs.
+    pub gestures: BTreeMap<GestureDirection, ActionRingPresentation>,
+}
+
+/// The gesture hint: the gestures of the gesture button being held, or none
+/// once it is released, a swipe ran, or the hint is off.
+///
+/// Its own cell, as [`ActionFeedbackObservation`] is. The agent owns when the
+/// hint shows: only after the button has been held for the user's delay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GestureHintObservation {
+    /// See [`Generation`]. Pass it back to the next
+    /// [`Agent::observe_gesture_hint`].
+    pub generation: Generation,
+    /// The hint to show, or `None` for none, which is also how it ends.
+    pub shown: Option<GestureHint>,
     /// Configured UI locale, or `None` to follow the overlay host's system
     /// locale.
     pub language: Option<String>,
@@ -935,6 +1102,28 @@ pub struct NoticeObservation {
     /// Configured UI locale, or `None` to follow the overlay host's system
     /// locale.
     pub language: Option<String>,
+}
+
+/// A notification is one bounded operation, even when two pulses are requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HapticPattern {
+    /// One confirmation pulse.
+    Single,
+    /// Two pulses separated by a short pause.
+    Double,
+}
+
+/// Why the agent could not confirm the complete notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HapticNotificationError {
+    /// No usable haptic device, or the target changed between pulses.
+    Unavailable,
+    /// More than one online haptic device.
+    Ambiguous,
+    /// Another notification, ring feedback, shutdown or cooldown takes priority.
+    Busy,
+    /// A play failed or timed out. A pulse may have reached the device.
+    Failed,
 }
 
 /// Why an Actions Ring interaction command was rejected.
@@ -1044,15 +1233,15 @@ pub trait Agent {
     /// instead of having missed its invocation. The method stays because trait
     /// order is wire format.
     async fn next_action_ring() -> Option<ActionRingInvocation>;
-    /// Report a changed highlighted slot for optional haptic feedback.
+    /// Report a changed highlighted item for optional haptic feedback.
     async fn action_ring_hover(
         session_id: u64,
-        slot: ActionRingSlot,
+        path: ActionRingPath,
     ) -> Result<(), ActionRingCommandError>;
-    /// Execute the snapshotted action in `slot` and consume the session.
+    /// Execute the snapshotted action at `path` and consume the session.
     async fn action_ring_activate(
         session_id: u64,
-        slot: ActionRingSlot,
+        path: ActionRingPath,
     ) -> Result<(), ActionRingCommandError>;
     /// Close a ring without executing an action.
     async fn action_ring_cancel(session_id: u64);
@@ -1263,4 +1452,31 @@ pub trait Agent {
     /// held trigger cancels instead of choosing the slot last reported by
     /// [`Agent::action_ring_hover`].
     async fn action_ring_unhover(session_id: u64) -> Result<(), ActionRingCommandError>;
+    /// Play `pulse` on the device at `route` now, for a client outside the
+    /// Actions Ring (the CLI, a script), and answer once it played or failed.
+    ///
+    /// Plays share the Actions Ring's single-flight haptic worker: a play a
+    /// newer one replaced before it reached the device answers
+    /// [`WriteError::WriteSuperseded`]. A device the agent does not list
+    /// online answers [`WriteError::DeviceNotFound`] or
+    /// [`WriteError::DeviceUnreachable`], and one without measured `0x19b0`
+    /// [`WriteError::FeatureUnsupported`], before anything is sent. When the
+    /// firmware engine is off, the agent turns it on for a burst of plays and
+    /// back off once they stop, as it does for a ring session.
+    async fn play_haptic(route: DeviceRoute, pulse: HapticPulse) -> Result<(), WriteError>;
+    /// Notify the sole online haptic device without changing its configuration.
+    async fn notify_haptic(pattern: HapticPattern) -> Result<(), HapticNotificationError>;
+    /// Long-poll the transient action indicator: answers as soon as it
+    /// differs from generation `since`, or with the unchanged indicator after
+    /// [`OBSERVE_HOLD`].
+    async fn observe_action_feedback(since: Generation) -> ActionFeedbackObservation;
+    /// Long-poll the gesture hint: answers as soon as it differs from
+    /// generation `since`, or with the unchanged hint after [`OBSERVE_HOLD`].
+    async fn observe_gesture_hint(since: Generation) -> GestureHintObservation;
+    /// Adjust an eligible item by one wheel step, leaving the session open.
+    async fn action_ring_adjust(
+        session_id: u64,
+        path: ActionRingPath,
+        up: bool,
+    ) -> Result<(), ActionRingCommandError>;
 }

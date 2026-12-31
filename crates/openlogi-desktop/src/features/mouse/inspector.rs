@@ -15,16 +15,20 @@ use gpui_kit::component::{
     input::InputState, scroll::ScrollableElement as _, v_flex,
 };
 use openlogi_core::binding::{
-    Action, ButtonId, GamingLayout, GestureDirection, default_binding, default_binding_on,
+    Action, ButtonId, CustomShortcut, GamingLayout, GestureDirection, ShortcutLabel,
+    default_binding, default_binding_on,
 };
+use openlogi_core::config::GestureHaptics;
 
 use super::editor_mode::Selection;
 use super::force_sensing::{PressForce, force_sensing_row};
+use super::hotspots::MouseControlId;
 use super::thumbwheel::{ThumbwheelDirection, ThumbwheelPreset, custom_pair_label};
 use super::view::MouseModelView;
 use crate::features::binding_editor::{
-    ActionOffer, GESTURE_BUTTON_ICON, PickFn, action_icon_path, action_rows_with,
-    application_editor, command_editor, editor_section, gesture_direction_icon,
+    ActionOffer, GESTURE_BUTTON_ICON, MacroEditor, PickFn, ShortcutError, action_icon_path,
+    action_rows_with, application_editor, command_editor, editor_section, gesture_direction_icon,
+    saved_macro_names,
 };
 use crate::state::AppState;
 use crate::ui::action::localized_action_label;
@@ -49,6 +53,8 @@ pub(super) struct BindingInspectorData<'a> {
     pub virtual_thumbwheel: bool,
     /// Buttons that hold the wheel to scroll sideways, from the global profile.
     pub wheel_hold: &'a BTreeSet<ButtonId>,
+    /// What the device's gesture swipes play, `None` without a haptic engine.
+    pub gesture_haptics: Option<GestureHaptics>,
     pub editing_app: Option<&'a str>,
     pub overridden: Option<&'a BTreeMap<ButtonId, Action>>,
     /// The haptic panel's press-force row, present only while
@@ -65,8 +71,13 @@ pub(super) struct ActionPickerContext<'a> {
     pub open: bool,
     pub search: &'a Entity<InputState>,
     pub shortcut_input: &'a Entity<InputState>,
+    /// The custom shortcut's optional name, offered for a tapped chord.
+    pub shortcut_label_input: &'a Entity<InputState>,
     pub application_input: &'a Entity<InputState>,
     pub command_input: &'a Entity<InputState>,
+    /// The timed-macro editor. `None` for a second action library on the
+    /// same panel, since one editor cannot be shown twice.
+    pub macro_editor: Option<&'a Entity<MacroEditor>>,
     pub shortcut_mode: ShortcutMode,
     /// The thumb-wheel direction the custom thumb-wheel editor binds.
     pub wheel_direction: ThumbwheelDirection,
@@ -90,19 +101,6 @@ pub(super) struct InvalidDrafts {
     pub command: bool,
 }
 
-/// Why the custom shortcut editor shows an error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ShortcutError {
-    /// The typed text, or the recorded key, is not a chord a shortcut can
-    /// send.
-    Unrecognized,
-    /// Record saw Shift with a digit or symbol key, which it cannot record
-    /// (see [`Recording::ShiftedSymbol`]). Typing the chord still works.
-    ///
-    /// [`Recording::ShiftedSymbol`]: crate::features::binding_editor::Recording::ShiftedSymbol
-    ShiftedSymbol,
-}
-
 /// Whether the custom shortcut editor records a tapped or a held chord.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ShortcutMode {
@@ -112,9 +110,15 @@ pub(super) enum ShortcutMode {
 }
 
 impl ShortcutMode {
-    fn action(self, combo: openlogi_core::binding::KeyCombo) -> Action {
+    /// The action Add commits. Only a tapped chord is a custom shortcut, so
+    /// only it carries the name; a held chord has no name to show.
+    fn action(
+        self,
+        combo: openlogi_core::binding::KeyCombo,
+        label: Option<ShortcutLabel>,
+    ) -> Action {
         match self {
-            Self::Tap => Action::CustomShortcut(combo),
+            Self::Tap => Action::CustomShortcut(CustomShortcut::new(combo).with_label(label)),
             Self::Hold => Action::HoldShortcut(combo),
         }
     }
@@ -220,6 +224,28 @@ fn button_inspector(
         .get(&button)
         .cloned()
         .unwrap_or_else(|| default_binding_on(data.layout, button));
+    // A wheel notch fires its action once and has no release, so an action
+    // that lasts as long as its press is not offered for it.
+    let wheel_turn = button.is_wheel_rotation();
+    let release = if wheel_turn {
+        Release::None
+    } else {
+        Release::Delivered
+    };
+    let extra: Vec<Action> = data
+        .extra_actions
+        .iter()
+        .filter(|action| !wheel_turn || !action.is_held())
+        .cloned()
+        .collect();
+    // The hook that sees a wheel turn cannot say which mouse turned, so an
+    // action that needs the firing device would be saved and then never run.
+    let hidden: Vec<Action> = data
+        .hidden_actions
+        .iter()
+        .chain(Action::NEEDS_FIRING_DEVICE.iter().filter(|_| wheel_turn))
+        .cloned()
+        .collect();
     let observer = picker.view.clone();
     let on_pick: PickFn = Rc::new(move |action, _window, cx| {
         AppState::apply(cx, |state| state.commit_binding(button, action));
@@ -236,7 +262,39 @@ fn button_inspector(
             Some(button_status(button, &action, data, overridden)),
             pal,
         ))
+        .when(button == ButtonId::MiddleClick || wheel_turn, |panel| {
+            panel.child(wheel_rotation_row(button, picker.view, pal))
+        })
+        .when(wheel_turn, |panel| {
+            panel.child(
+                div()
+                    .text_caption()
+                    .text_color(pal.text_muted)
+                    .child(tr!("pointer.wheel_rotation_hint")),
+            )
+        })
         .child(current_action_card(&action, picker, pal))
+        .when(wheel_turn && action != default_binding(button), |panel| {
+            let observer = picker.view.clone();
+            panel.child(
+                control_button("inspector-wheel-use-scrolling")
+                    .debug_selector(|| "inspector-wheel-use-scrolling".into())
+                    .w_full()
+                    .icon(IconName::Undo)
+                    .label(tr!("pointer.wheel_use_scrolling"))
+                    .on_click(move |_, _, cx| {
+                        // The direction's own scroll is its default, which
+                        // the agent leaves to the system.
+                        AppState::apply(cx, |state| {
+                            state.commit_binding(button, default_binding(button))
+                        });
+                        observer.update(cx, |view, cx| {
+                            view.close_action_picker();
+                            cx.notify();
+                        });
+                    }),
+            )
+        })
         .children(wheel_hold_section(
             button,
             data,
@@ -260,33 +318,38 @@ fn button_inspector(
                     }),
             )
         })
-        .when(can_enable_gestures(button, data.editing_app), |panel| {
-            let observer = picker.view.clone();
-            let unavailable = button == ButtonId::DpiToggle && !data.dpi_gestures;
-            panel
-                .child(
-                    control_button("inspector-use-gestures")
-                        .w_full()
-                        .icon(Icon::empty().path(GESTURE_BUTTON_ICON))
-                        .label(tr!("actions.use_gestures"))
-                        .disabled(unavailable)
-                        .on_click(move |_, _, cx| {
-                            AppState::apply(cx, |state| state.commit_gesture_mode(button, true));
-                            observer.update(cx, |view, cx| {
-                                view.select_gesture_direction(GestureDirection::Click);
-                                cx.notify();
-                            });
-                        }),
-                )
-                .when(unavailable, |panel| {
-                    panel.child(
-                        div()
-                            .text_body()
-                            .text_color(pal.text_muted)
-                            .child(tr!("actions.dpi_gestures_unavailable")),
+        .when(
+            !wheel_turn && can_enable_gestures(button, data.editing_app),
+            |panel| {
+                let observer = picker.view.clone();
+                let unavailable = button == ButtonId::DpiToggle && !data.dpi_gestures;
+                panel
+                    .child(
+                        control_button("inspector-use-gestures")
+                            .w_full()
+                            .icon(Icon::empty().path(GESTURE_BUTTON_ICON))
+                            .label(tr!("actions.use_gestures"))
+                            .disabled(unavailable)
+                            .on_click(move |_, _, cx| {
+                                AppState::apply(cx, |state| {
+                                    state.commit_gesture_mode(button, true)
+                                });
+                                observer.update(cx, |view, cx| {
+                                    view.select_gesture_direction(GestureDirection::Click);
+                                    cx.notify();
+                                });
+                            }),
                     )
-                })
-        })
+                    .when(unavailable, |panel| {
+                        panel.child(
+                            div()
+                                .text_body()
+                                .text_color(pal.text_muted)
+                                .child(tr!("actions.dpi_gestures_unavailable")),
+                        )
+                    })
+            },
+        )
         .children(
             data.press_force
                 .map(|press_force| force_sensing_row(press_force, pal)),
@@ -297,10 +360,12 @@ fn button_inspector(
                 Some(&action),
                 picker,
                 ActionOffer {
-                    extra: data.extra_actions,
-                    hidden: data.hidden_actions,
+                    extra: &extra,
+                    hidden: &hidden,
+                    saved_macros: &[],
+                    folding: None,
                 },
-                Release::Delivered,
+                release,
                 &on_pick,
                 pal,
                 cx,
@@ -390,6 +455,28 @@ fn wheel_hold_row(
     )
 }
 
+/// The haptic mouse's switch for a tap when a swipe runs its action. It
+/// covers every HID++ gesture source of the device, so each of their
+/// inspectors shows the same switch.
+fn gesture_haptics_row(haptics: GestureHaptics, pal: Palette) -> impl IntoElement {
+    toggle_row(
+        "inspector-gesture-haptics-row",
+        pal,
+        tr!("actions.gesture_haptics"),
+        tr!("actions.gesture_haptics_description"),
+        Toggle::new("inspector-gesture-haptics-toggle")
+            .selected(haptics != GestureHaptics::Off)
+            .on_change(|enabled, _window, cx| {
+                let haptics = if *enabled {
+                    GestureHaptics::Tap
+                } else {
+                    GestureHaptics::Off
+                };
+                AppState::apply(cx, |state| state.commit_gesture_haptics(haptics));
+            }),
+    )
+}
+
 fn inherited_gesture_inspector(
     button: ButtonId,
     app: &str,
@@ -414,6 +501,11 @@ fn inherited_gesture_inspector(
             Some(tr!("profiles.inherited_from_default")),
             pal,
         ))
+        // The wheel's two directions are bindings of their own, reached from
+        // the middle button whatever that button itself does.
+        .when(button == ButtonId::MiddleClick, |panel| {
+            panel.child(wheel_rotation_row(button, picker.view, pal))
+        })
         .child(gesture_summary_card(picker, pal))
         .child(div().text_caption().text_color(pal.text_muted).child(tr!(
             "actions.app_profile_action_replaces_gestures",
@@ -442,6 +534,8 @@ fn inherited_gesture_inspector(
                 ActionOffer {
                     extra: data.extra_actions,
                     hidden: data.hidden_actions,
+                    saved_macros: &[],
+                    folding: None,
                 },
                 Release::Delivered,
                 &on_pick,
@@ -483,6 +577,11 @@ fn gesture_inspector(
             Some(tr!("actions.five_directions")),
             pal,
         ))
+        // As in the single-action inspector: gestures on the middle button
+        // must not hide the wheel's own bindings.
+        .when(button == ButtonId::MiddleClick, |panel| {
+            panel.child(wheel_rotation_row(button, picker.view, pal))
+        })
         .child(gesture_directions(
             direction,
             gesture_map,
@@ -506,6 +605,13 @@ fn gesture_inspector(
                     });
                 }),
         )
+        // Device-wide, so only the global profile offers it, as it does
+        // wheel hold; and only on HID++ gesture sources, whose swipes tap.
+        .when_some(
+            data.gesture_haptics
+                .filter(|_| data.editing_app.is_none() && button.is_hidpp_gesture_source()),
+            |panel, haptics| panel.child(gesture_haptics_row(haptics, pal)),
+        )
         .children(
             data.press_force
                 .map(|press_force| force_sensing_row(press_force, pal)),
@@ -518,6 +624,8 @@ fn gesture_inspector(
                 ActionOffer {
                     extra: &[],
                     hidden: data.hidden_actions,
+                    saved_macros: &[],
+                    folding: None,
                 },
                 Release::Delivered,
                 &on_pick,
@@ -622,10 +730,14 @@ fn thumbwheel_body(
         wheel_direction,
         ..picker
     };
+    let tap_picker = ActionPickerContext {
+        macro_editor: picker.macro_editor.filter(|_| !preset_picker.open),
+        ..picker
+    };
     v_flex()
         .gap_3()
         .child(thumbwheel_inspector(data, preset_picker, pal, cx))
-        .child(thumbwheel_tap_section(data, picker, pal, cx))
+        .child(thumbwheel_tap_section(data, tap_picker, pal, cx))
 }
 
 #[expect(
@@ -678,6 +790,7 @@ fn thumbwheel_inspector(
             tr!("common.preset"),
             current_icon,
             current_label,
+            None,
             picker,
             pal,
         ))
@@ -714,12 +827,12 @@ fn thumbwheel_inspector(
                                             .text_color(rgb(ACCENT_BLUE)),
                                     )
                                 })
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     AppState::apply(cx, |state| {
                                         state.commit_thumbwheel_preset(preset)
                                     });
                                     observer.update(cx, |view, cx| {
-                                        view.close_thumbwheel_preset_picker();
+                                        view.close_thumbwheel_preset_picker(window, cx);
                                         cx.notify();
                                     });
                                 })
@@ -745,10 +858,10 @@ fn thumbwheel_inspector(
                     .w_full()
                     .icon(IconName::Undo)
                     .label(tr!("profiles.use_the_default_profile"))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         AppState::apply(cx, AppState::clear_app_thumbwheel);
                         observer.update(cx, |view, cx| {
-                            view.close_thumbwheel_preset_picker();
+                            view.close_thumbwheel_preset_picker(window, cx);
                             cx.notify();
                         });
                     }),
@@ -807,6 +920,8 @@ fn thumbwheel_tap_section(
                     // this list. The catalog already leaves them out.
                     extra: &[],
                     hidden: data.hidden_actions,
+                    saved_macros: &[],
+                    folding: None,
                 },
                 Release::None,
                 &on_pick_tap,
@@ -855,10 +970,10 @@ fn thumbwheel_custom_editor(
         .into_iter()
         .find_map(|(side, action)| (side == direction).then_some(action));
     let observer = picker.view.clone();
-    let on_pick: PickFn = Rc::new(move |action, _window, cx| {
+    let on_pick: PickFn = Rc::new(move |action, window, cx| {
         AppState::apply(cx, |state| state.commit_binding(direction.button(), action));
         observer.update(cx, |view, cx| {
-            view.close_thumbwheel_preset_picker();
+            view.close_thumbwheel_preset_picker(window, cx);
             cx.notify();
         });
     });
@@ -883,9 +998,9 @@ fn thumbwheel_custom_editor(
                             button.selected_border(true, pal).selected_fill(true)
                         })
                         .label(label)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view.update(cx, |view, cx| {
-                                view.set_thumbwheel_custom_direction(option);
+                                view.set_thumbwheel_custom_direction(option, window, cx);
                                 cx.notify();
                             });
                         })
@@ -898,6 +1013,8 @@ fn thumbwheel_custom_editor(
             ActionOffer {
                 extra: &extra,
                 hidden: data.hidden_actions,
+                saved_macros: &[],
+                folding: None,
             },
             Release::None,
             &on_pick,
@@ -932,6 +1049,10 @@ fn current_action_card(
         tr!("actions.current_action"),
         action_icon_path(action),
         localized_action_label(action),
+        match action {
+            Action::CustomShortcut(shortcut) => Some(shortcut.clone()),
+            _ => None,
+        },
         picker,
         pal,
     )
@@ -943,6 +1064,7 @@ fn gesture_summary_card(picker: ActionPickerContext<'_>, pal: Palette) -> impl I
         tr!("actions.current_action"),
         GESTURE_BUTTON_ICON,
         tr!("actions.five_directions"),
+        None,
         picker,
         pal,
     )
@@ -953,6 +1075,7 @@ fn selection_card(
     caption: gpui::SharedString,
     icon: &'static str,
     value: gpui::SharedString,
+    seed: Option<CustomShortcut>,
     picker: ActionPickerContext<'_>,
     pal: Palette,
 ) -> impl IntoElement {
@@ -1016,6 +1139,11 @@ fn selection_card(
         .on_click(move |_, window, cx| {
             view.update(cx, |model, cx| {
                 toggle(model, window, cx, opening);
+                // Reopening a named shortcut starts from what it already is,
+                // so renaming it doesn't mean retyping the chord.
+                if let Some(shortcut) = seed.as_ref().filter(|_| opening) {
+                    model.seed_custom_shortcut(shortcut, window, cx);
+                }
                 cx.notify();
             });
         })
@@ -1044,6 +1172,11 @@ fn action_library(
     cx: &Context<MouseModelView>,
 ) -> impl IntoElement {
     let query = picker.search.read(cx).value();
+    let saved_macros = saved_macro_names(cx);
+    let offer = ActionOffer {
+        saved_macros: &saved_macros,
+        ..offer
+    };
     let rows = action_rows_with(id_prefix, current, &query, offer, on_pick, pal);
     v_flex()
         .gap_2()
@@ -1083,6 +1216,11 @@ fn action_library(
             on_pick,
             pal,
         ))
+        .children(
+            picker
+                .macro_editor
+                .map(|editor| macro_editor_section(id_prefix, editor, on_pick, pal, cx)),
+        )
         .child(editor_section(tr!("actions.actions"), pal))
         .child(control_input(picker.search).cleanable(true))
         .child(
@@ -1101,6 +1239,83 @@ fn action_library(
         )
 }
 
+/// The timed-macro editor with its Add button. Add stays disabled until the
+/// text parses, so a macro that would not play cannot be bound.
+fn macro_editor_section(
+    id_prefix: &'static str,
+    editor: &Entity<MacroEditor>,
+    on_pick: &PickFn,
+    pal: Palette,
+    cx: &Context<MouseModelView>,
+) -> impl IntoElement {
+    let ready = editor.read(cx).key_macro().is_some();
+    let submit = editor.clone();
+    let on_pick = on_pick.clone();
+    v_flex()
+        .gap_1()
+        .child(editor_section(tr!("actions.macro_heading"), pal))
+        .child(editor.clone())
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new(format!("{id_prefix}-macro-add"))
+                        .debug_selector(move || format!("{id_prefix}-macro-add"))
+                        .compact()
+                        .label(tr!("common.add"))
+                        .disabled(!ready)
+                        .on_click(move |_, window, cx| {
+                            let key_macro = submit.read(cx).key_macro().cloned();
+                            if let Some(key_macro) = key_macro {
+                                (on_pick)(Action::Macro(key_macro), window, cx);
+                            }
+                        }),
+                )
+                .child(
+                    Button::new(format!("{id_prefix}-macro-library"))
+                        .debug_selector(move || format!("{id_prefix}-macro-library"))
+                        .compact()
+                        .label(tr!("macros.open_library"))
+                        .on_click(|_, _, cx| crate::windows::macros::open(cx)),
+                ),
+        )
+}
+
+/// The Middle Button / Wheel Up / Wheel Down choice. The main wheel has no
+/// target of its own on the diagram, so its two directions are reached from
+/// the wheel's button.
+fn wheel_rotation_row(
+    current: ButtonId,
+    view: &Entity<MouseModelView>,
+    pal: Palette,
+) -> impl IntoElement {
+    h_flex().gap_2().children(
+        [
+            ("click", ButtonId::MiddleClick),
+            ("up", ButtonId::WheelScrollUp),
+            ("down", ButtonId::WheelScrollDown),
+        ]
+        .into_iter()
+        .map(|(id, option)| {
+            let selected = option == current;
+            let view = view.clone();
+            control_button(format!("inspector-wheel-{id}"))
+                .debug_selector(move || format!("inspector-wheel-{id}"))
+                .selected(selected)
+                .when(selected, |button| {
+                    button.selected_border(true, pal).selected_fill(true)
+                })
+                .label(tr!(option.translation_key()))
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |view, cx| {
+                        view.select(MouseControlId::Button(option));
+                        cx.notify();
+                    });
+                })
+        }),
+    )
+}
+
 /// A single-field "Custom Shortcut" editor, matching the Action Ring editor's
 /// `shortcut_editor` (`features/action_ring/editor.rs`) so the same custom
 /// action is reachable from the plain per-button picker, not just the ring.
@@ -1117,6 +1332,7 @@ fn custom_shortcut_editor(
     pal: Palette,
 ) -> impl IntoElement {
     let input = picker.shortcut_input;
+    let label_input = picker.shortcut_label_input;
     // Without a release a held chord could only be tapped, so only Tap is offered.
     let mode = match release {
         Release::Delivered => picker.shortcut_mode,
@@ -1125,6 +1341,7 @@ fn custom_shortcut_editor(
     let recording = picker.shortcut_recording;
     let view = picker.view;
     let submit_input = input.clone();
+    let submit_label = label_input.clone();
     let on_pick = on_pick.clone();
     let record_view = view.clone();
     let view = view.clone();
@@ -1184,11 +1401,27 @@ fn custom_shortcut_editor(
                         .label(tr!("common.add"))
                         .on_click(move |_, window, cx| {
                             let shortcut = submit_input.read(cx).value().to_string();
-                            match shortcut.parse::<openlogi_core::binding::KeyCombo>() {
-                                Ok(combo) => (on_pick)(mode.action(combo), window, cx),
-                                Err(_) => view.update(cx, |view, cx| {
+                            let label = match mode {
+                                ShortcutMode::Tap => {
+                                    ShortcutLabel::parse_optional(&submit_label.read(cx).value())
+                                }
+                                ShortcutMode::Hold => Ok(None),
+                            };
+                            let parsed = shortcut
+                                .parse::<openlogi_core::binding::KeyCombo>()
+                                .map_err(|_| ShortcutError::Unrecognized)
+                                .and_then(|combo| {
+                                    label
+                                        .map(|label| (combo, label))
+                                        .map_err(|_| ShortcutError::InvalidName)
+                                });
+                            match parsed {
+                                Ok((combo, label)) => {
+                                    (on_pick)(mode.action(combo, label), window, cx);
+                                }
+                                Err(error) => view.update(cx, |view, cx| {
                                     view.edit_picker_drafts(|drafts| {
-                                        drafts.invalid.shortcut = Some(ShortcutError::Unrecognized);
+                                        drafts.invalid.shortcut = Some(error);
                                     });
                                     cx.notify();
                                 }),
@@ -1196,6 +1429,13 @@ fn custom_shortcut_editor(
                         }),
                 ),
         )
+        .when(mode == ShortcutMode::Tap, |editor| {
+            editor.child(
+                div()
+                    .debug_selector(move || format!("{id_prefix}-custom-shortcut-name"))
+                    .child(control_input(label_input).cleanable(true)),
+            )
+        })
         .when(recording, |editor| {
             editor.child(
                 div()
@@ -1211,12 +1451,7 @@ fn custom_shortcut_editor(
                     .debug_selector(move || format!("{id_prefix}-custom-shortcut-error"))
                     .text_caption()
                     .text_color(pal.text_danger)
-                    .child(match error {
-                        ShortcutError::Unrecognized => {
-                            tr!("action_ring.custom_action_invalid_input")
-                        }
-                        ShortcutError::ShiftedSymbol => tr!("actions.shifted_symbol_unrecordable"),
-                    }),
+                    .child(error.message()),
             )
         })
 }
@@ -1268,6 +1503,27 @@ fn gesture_action(
 mod tests {
     use super::*;
 
+    /// A tapped chord keeps the name typed beside it; a held chord is not a
+    /// custom shortcut and has nowhere to keep one.
+    #[test]
+    fn only_a_tapped_shortcut_carries_its_name() {
+        let combo: openlogi_core::binding::KeyCombo = "Alt+Shift+F".parse().expect("valid chord");
+        let name = ShortcutLabel::try_new("Voice input").expect("valid name");
+
+        let Action::CustomShortcut(tapped) =
+            ShortcutMode::Tap.action(combo.clone(), Some(name.clone()))
+        else {
+            panic!("Tap commits a custom shortcut");
+        };
+        assert_eq!(tapped.combo(), &combo);
+        assert_eq!(tapped.label(), Some(&name));
+
+        assert_eq!(
+            ShortcutMode::Hold.action(combo.clone(), Some(name)),
+            Action::HoldShortcut(combo)
+        );
+    }
+
     #[test]
     fn default_profile_offers_gestures_for_every_supported_button() {
         let supported: Vec<_> = ButtonId::ALL
@@ -1311,6 +1567,7 @@ mod tests {
             hidden_actions: &[],
             virtual_thumbwheel: true,
             wheel_hold,
+            gesture_haptics: None,
             editing_app: None,
             overridden: None,
             press_force: None,

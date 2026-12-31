@@ -44,6 +44,7 @@ pub use load::{
     BacklightLoad, DisableKeysLoad, DpiLoad, EasySwitchLoad, FnLockLoad, ForceSensingLoad,
     OnboardLoad, PointerSpeedLoad, ReportRateLoad, SidetoneLoad, SmartShiftLoad,
 };
+pub(crate) use macros::{MacroCommitError, MacroUseRow};
 pub(crate) use receivers::{ReceiverSlot, ReceiverSlots, SlotOccupant};
 
 /// Result of confirming a SmartShift write by reading the value back.
@@ -95,12 +96,14 @@ mod events;
 mod flow;
 mod fn_lock;
 mod force_sensing;
+mod gamepad;
 mod gaming_keys;
 mod host_switch;
 mod inventory;
 mod light;
 mod lighting;
 mod load;
+mod macros;
 mod onboard;
 mod os_layout;
 mod pointer;

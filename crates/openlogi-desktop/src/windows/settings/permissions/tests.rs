@@ -27,6 +27,7 @@ fn status(granted: bool, open_failures: bool) -> AgentStatus {
         hid_open_failures: open_failures,
         secure_input: openlogi_ipc::SecureInput::Off,
         virtual_keyboard: openlogi_ipc::VirtualKeyboardStatus::Unsupported,
+        virtual_gamepads: Vec::new(),
     }
 }
 

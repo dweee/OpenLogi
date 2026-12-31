@@ -28,7 +28,7 @@ files; **keep this table in sync when you add or move one**:
 |---|---|
 | `openlogi-agent/src/activity_macos.rs` | the device-I/O gate's levels: the `IOPMConnection` powerd subscription (hand-declared SPI, see below) and the `CGSessionCopyCurrentDictionary` console read |
 | `openlogi-agent/src/status_item.rs` | safe `objc2` wrappers over `NSStatusItem` / `NSMenu` / `NSMenuItem` |
-| `openlogi-agent/src/tray.rs` | the menu-bar semantics, `MenuTarget` + `SessionTarget` (`define_class!`), the Accessory `NSApplication` loop, the `NSWorkspace` session (fast-user-switch) notifications |
+| `openlogi-agent/src/tray.rs` | the menu-bar semantics, `MenuTarget` + `SessionTarget` + the `NSApplicationDelegate` `AppDelegate` (`define_class!`), the Accessory `NSApplication` loop, the `NSWorkspace` session (fast-user-switch) notifications, `terminate:` routed to the graceful exit, the `NSRunningApplication` quit of a running GUI |
 | `openlogi-agent-core/src/watchers/camera.rs` | the CoreMediaIO "camera is running" property read |
 | `openlogi-camera/src/capture_macos.rs` | `AVCaptureSession` capture + the `define_class!` frame delegate, and the Camera TCC prompt |
 | `openlogi-camera/src/macos.rs` | `AVCaptureDevice` enumeration (`objc2-av-foundation`), with `modelID` read as nullable |
@@ -49,7 +49,7 @@ files; **keep this table in sync when you add or move one**:
 | `openlogi-inject/src/inject/macos/{app_services,dock,symbolic_hotkey}.rs` | the `dlopen`'d private SPIs: `CoreDockSendNotification` and the CGS symbolic-hotkey trio |
 | `openlogi-inject/src/inject/macos/keyboard_layout.rs` | the active keyboard layout's `uchr` data (Text Input Source Services, read on the main thread) and `UCKeyTranslate` over it |
 | `openlogi-inject/src/inject/macos/main_thread.rs` | the bounded hand-off of main-thread work from the action worker to the main queue (`dispatch2`) |
-| `openlogi-inject/src/inject/macos/virtual_keyboard/device.rs` | the `IOHIDUserDevice` virtual keyboard that key synthesis types through: its creation (which needs the `com.apple.developer.hid.virtual.device` entitlement) and its timestamped input reports. The report state in `virtual_keyboard.rs` above it is safe code |
+| `openlogi-inject/src/inject/macos/hid_user_device.rs` | the `IOHIDUserDevice` behind the virtual keyboard that key synthesis types through and the opt-in virtual gamepad: its creation (which needs the `com.apple.developer.hid.virtual.device` entitlement), its timestamped input reports, and for the gamepad the dispatch queue, set-report block and activate/cancel lifecycle that deliver a host's output reports (rumble). The report state in `macos/virtual_keyboard.rs` and `gamepad/macos.rs` above it is safe code |
 | `openlogi-overlay/src/platform.rs` | the Actions Ring helper's window policy and reused panel lifecycle: accessory activation, a non-activating panel that a click does not make key (with `NSWindowAnimationBehavior::None` on the ring), `MacRingWindow` frame repositioning/resizing and `display` / `orderFront:` / `orderOut:` over `NSScreen` coordinates, the `NSEvent` global click-away monitor (`block2`), and `CGGetActiveDisplayList` / `CGDisplayBounds` |
 | `openlogi-permissions/src/macos.rs` | non-prompting permission reads + System-Settings deep links; `+[CBManager authorization]` via an `AnyClass` lookup |
 
@@ -119,11 +119,18 @@ every 2 s tray refresh under the old `cocoa`/`objc` 0.x path).
   there. Do **not** copy gpui's own `NSThread.isMainThread` + `dispatch2`
   runtime-check idiom; we use the compile-time `MainThreadMarker` guarantee.
 - The tray needs no `static` and no `thread_local`: `run_app_loop` is `-> !`, so
-  the status item, its `MenuTarget`, the `SessionTarget` and the powerd
-  `PowerConnection` are bound as locals that outlive `NSApplication::run()`.
-  They must stay bound — menu items reference their target *weakly*, the
-  notification center does the same, and the power callback's `param` points
-  into the connection's own `Arc`.
+  the status item, its `MenuTarget`, the `SessionTarget`, the `AppDelegate` and
+  the powerd `PowerConnection` are bound as locals that outlive
+  `NSApplication::run()`. They must stay bound — menu items reference their
+  target *weakly*, the notification center does the same,
+  `NSApplication.delegate` is a weak property, and the power callback's
+  `param` points into the connection's own `Arc`.
+- The agent's `NSApplication` always has a delegate, and its
+  `applicationShouldTerminate:` never returns: it blocks the main thread in the
+  same lifecycle handoff the menu's Quit uses until the core has restored
+  firmware capture and exited. Without it AppKit answers `terminate:` — an
+  Apple-Event quit, logout, shutdown — with a bare `exit()` that leaves every
+  diverted control leaked in device RAM (#917).
 - `openlogi-camera`'s frame delegate is deliberately the opposite: an
   `NSObject` subclass with no `thread_kind`, because AVFoundation drives it on
   a background dispatch queue. Its one ivar is the owning session's
@@ -291,11 +298,16 @@ under a `SAFETY` comment. Where it currently lives on macOS:
   thread reads the layout), so a worker hands the read to the main queue and
   waits a bounded time; only `UCKeyTranslate`, a pure function of the copied
   data, runs on the worker.
-- `inject/macos/virtual_keyboard/device.rs` — `IOHIDUserDevice::with_properties`,
-  `handle_report_with_time_stamp` over the eight-byte report, `mach2`'s
-  `mach_absolute_time` for its timestamp, and the `Send` impl that lets the
-  process-wide slot hold the device. The device is never scheduled on a dispatch
-  queue, so it needs no `Activate` / `Cancel` pair: releasing it removes it.
+- `inject/macos/hid_user_device.rs` — `IOHIDUserDevice::with_properties`,
+  `handle_report_with_time_stamp` over a device's input report (the keyboard's
+  eight bytes, the gamepad's 64), `mach2`'s `mach_absolute_time` for its
+  timestamp, the `Send` impl that lets each process-wide slot hold its
+  device, and for the gamepad the set-report block's report slice and the
+  queue/cancel-handler registration. The keyboard is never scheduled on a
+  dispatch queue, so it needs no `Activate` / `Cancel` pair: releasing it
+  removes it. The gamepad is scheduled so output reports reach it; it is
+  activated on creation, cancelled on drop, and its cancel handler holds the
+  last reference until cancelling finishes.
 - `permissions/macos.rs` — the CoreBluetooth force-link and the `CBManager`
   class-method send. `IOHIDCheckAccess` needs none: `objc2-io-kit` exposes it as
   a safe fn, in `openlogi-permissions` and `openlogi-hid` alike.

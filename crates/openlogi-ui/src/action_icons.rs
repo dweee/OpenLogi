@@ -26,6 +26,7 @@ use gpui::{AssetSource, Result, SharedString};
 /// `mouse-right`, which are lucide's `mouse` with one button filled in, and
 /// `square-1` … `square-3`, lucide's `square` around the digits of its
 /// `heading-1` … `heading-3`, for the Easy-Switch channel actions.
+/// `gamepad-2` marks the virtual gamepad's buttons.
 ///
 /// `x.svg` duplicates `IconName::Close` on purpose: the overlay does not depend
 /// on gpui-component, and its ring cancel target has to match the settings-side
@@ -57,9 +58,12 @@ const ACTION_ICONS: &[(&str, &[u8])] = &[
     ("action-icons/copy.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/copy.svg"))),
     ("action-icons/dot.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/dot.svg"))),
     ("action-icons/file.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/file.svg"))),
+    ("action-icons/folder-plus.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/folder-plus.svg"))),
     ("action-icons/folder.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/folder.svg"))),
+    ("action-icons/gamepad-2.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/gamepad-2.svg"))),
     ("action-icons/gauge.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/gauge.svg"))),
     ("action-icons/globe.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/globe.svg"))),
+    ("action-icons/grip-vertical.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/grip-vertical.svg"))),
     ("action-icons/grid-3x3.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/grid-3x3.svg"))),
     ("action-icons/heart.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/heart.svg"))),
     ("action-icons/keyboard.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/action-icons/keyboard.svg"))),

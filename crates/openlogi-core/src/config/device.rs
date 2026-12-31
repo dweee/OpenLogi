@@ -7,11 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::button_map::{deserialize_button_map, deserialize_button_maps_by_app};
+use super::gamepad::GamepadConfig;
 use super::settings::{
     CameraControls, CameraStreamMode, GKeyOwner, GamingKeyMode, GestureOwner, LightSettings,
     Lighting, MomentumScrolling, OnboardMemory, ScrollResolution, SmartShift,
-    ThumbwheelSensitivity, deserialize_gesture_owner,
+    ThumbwheelSensitivity, WheelMode, deserialize_gesture_owner,
 };
+use super::wheel_zoom::WheelZoom;
 use crate::binding::{
     Action, ActionRingConfig, Binding, ButtonId, GKeyProfile, GestureDirection, KeypadPage,
 };
@@ -258,9 +260,27 @@ pub struct DeviceConfig {
     /// action, never a per-direction gesture overlay.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub per_app_bindings: BTreeMap<String, BTreeMap<ButtonId, Action>>,
+    /// Per-application SmartShift wheel mode, keyed like
+    /// [`Self::per_app_bindings`] (exact id, `exe:<file>`, or `app:<alias>`).
+    /// Entering an application listed here switches the wheel to its mode;
+    /// leaving it for an unlisted application restores the device's own
+    /// [`Self::smartshift`] mode. Switching between two unlisted applications
+    /// writes nothing, so a manual toggle survives.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_app_wheel: BTreeMap<String, WheelMode>,
+    /// Per-application sensor DPI, keyed and switched like
+    /// [`Self::per_app_wheel`]; leaving a listed application restores the
+    /// device's own [`Self::dpi`]. The sensor does the scaling, so a per-app
+    /// speed adds no host-side processing to pointer movement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_app_dpi: BTreeMap<String, Dpi>,
     /// Host-rendered Actions Ring settings and complete per-application layouts.
     #[serde(default, skip_serializing_if = "ActionRingConfig::is_default")]
     pub action_ring: ActionRingConfig,
+    /// The virtual gamepad that stands for this mouse. See
+    /// [`Config::virtual_gamepad`](crate::config::Config::virtual_gamepad).
+    #[serde(default, skip_serializing_if = "GamepadConfig::is_default")]
+    pub gamepad: GamepadConfig,
     /// Ordered list of DPI presets cycled through by
     /// [`Action::CycleDpiPresets`] and indexed by
     /// [`Action::SetDpiPreset`]. Empty means "no presets configured" —
@@ -334,6 +354,10 @@ pub struct DeviceConfig {
     /// native, and is omitted from `config.toml`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub smooth_wheel: bool,
+    /// This device's [`WheelZoom`]. `None` (never configured) keeps the
+    /// wheel scrolling and is omitted from `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wheel_zoom: Option<WheelZoom>,
     /// Per-device momentum-scrolling override for the smoothed main wheel.
     /// `None` falls back to the app-wide
     /// [`AppSettings::momentum_scrolling`](crate::config::AppSettings::momentum_scrolling).
@@ -385,6 +409,13 @@ pub struct DeviceConfig {
     /// device's force alone".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_sensing: Option<u16>,
+    /// What this device plays when a swipe of one of its HID++ gesture
+    /// sources (the gesture button, the DPI button, the MX Master 4 haptic
+    /// panel) runs its action. Only a device with the HID++ `0x19b0` haptic
+    /// engine plays anything. [`GestureHaptics::Off`] (default) is silent,
+    /// and is omitted from `config.toml`.
+    #[serde(default, skip_serializing_if = "is_gesture_haptics_off")]
+    pub gesture_haptics: GestureHaptics,
     /// Known keys OpenLogi should disable on reconnect. `None` leaves the
     /// firmware unmanaged; an explicit empty set re-enables every known key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -499,7 +530,10 @@ impl Default for DeviceConfig {
             bindings: BTreeMap::new(),
             disabled_gestures: BTreeMap::new(),
             per_app_bindings: BTreeMap::new(),
+            per_app_wheel: BTreeMap::new(),
+            per_app_dpi: BTreeMap::new(),
             action_ring: ActionRingConfig::default(),
+            gamepad: GamepadConfig::default(),
             dpi_presets: Vec::new(),
             dpi: None,
             lighting: None,
@@ -513,6 +547,7 @@ impl Default for DeviceConfig {
             invert_scroll: false,
             scroll_resolution: None,
             smooth_wheel: false,
+            wheel_zoom: None,
             momentum_scrolling: None,
             host_switch_targets: Vec::new(),
             fn_lock: None,
@@ -520,6 +555,7 @@ impl Default for DeviceConfig {
             report_rate: None,
             pointer_speed: None,
             force_sensing: None,
+            gesture_haptics: GestureHaptics::Off,
             disabled_keys: None,
             onboard_memory: None,
             gshift_bindings: BTreeMap::new(),
@@ -529,6 +565,28 @@ impl Default for DeviceConfig {
             g_key_profile_names: BTreeMap::new(),
         }
     }
+}
+
+/// What a mouse with a haptic engine plays when a swipe of one of its
+/// gesture sources runs its action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureHaptics {
+    /// Nothing: the swipe runs its action silently.
+    #[default]
+    Off,
+    /// One short tap once the swipe's action runs.
+    Tap,
+}
+
+/// `skip_serializing_if` helper: gesture haptics that play nothing stay out
+/// of `config.toml`.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if requires a fn(&T) -> bool signature"
+)]
+fn is_gesture_haptics_off(haptics: &GestureHaptics) -> bool {
+    *haptics == GestureHaptics::Off
 }
 
 /// `skip_serializing_if` helper: a single-page keypad (or any other device)
@@ -562,7 +620,7 @@ fn is_default_g_key_owner(owner: &GKeyOwner) -> bool {
 }
 
 /// `serde(default)` helper for `bool` fields that default to `true`.
-fn default_true() -> bool {
+pub(super) fn default_true() -> bool {
     true
 }
 
@@ -571,7 +629,7 @@ fn default_true() -> bool {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's skip_serializing_if requires a fn(&T) -> bool signature"
 )]
-fn is_true(b: &bool) -> bool {
+pub(super) fn is_true(b: &bool) -> bool {
     *b
 }
 
@@ -581,7 +639,7 @@ fn is_true(b: &bool) -> bool {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's skip_serializing_if requires a fn(&T) -> bool signature"
 )]
-fn is_false(b: &bool) -> bool {
+pub(super) fn is_false(b: &bool) -> bool {
     !*b
 }
 
@@ -650,7 +708,13 @@ struct RawDeviceConfig {
     #[serde(default, deserialize_with = "deserialize_button_maps_by_app")]
     per_app_bindings: BTreeMap<String, BTreeMap<ButtonId, Action>>,
     #[serde(default)]
+    per_app_wheel: BTreeMap<String, WheelMode>,
+    #[serde(default)]
+    per_app_dpi: BTreeMap<String, Dpi>,
+    #[serde(default)]
     action_ring: ActionRingConfig,
+    #[serde(default)]
+    gamepad: GamepadConfig,
     #[serde(default, deserialize_with = "deserialize_dpi_presets")]
     dpi_presets: Vec<Dpi>,
     #[serde(default, deserialize_with = "deserialize_optional_dpi")]
@@ -678,6 +742,8 @@ struct RawDeviceConfig {
     #[serde(default)]
     smooth_wheel: bool,
     #[serde(default)]
+    wheel_zoom: Option<WheelZoom>,
+    #[serde(default)]
     momentum_scrolling: Option<MomentumScrolling>,
     #[serde(default)]
     host_switch_targets: Vec<String>,
@@ -691,6 +757,8 @@ struct RawDeviceConfig {
     pointer_speed: Option<PointerSpeed>,
     #[serde(default)]
     force_sensing: Option<u16>,
+    #[serde(default)]
+    gesture_haptics: GestureHaptics,
     disabled_keys: Option<BTreeSet<DisableKey>>,
     onboard_memory: Option<OnboardMemory>,
     #[serde(default, deserialize_with = "deserialize_button_map")]
@@ -749,7 +817,10 @@ impl From<RawDeviceConfig> for DeviceConfig {
             bindings,
             disabled_gestures: raw.disabled_gestures,
             per_app_bindings: raw.per_app_bindings,
+            per_app_wheel: raw.per_app_wheel,
+            per_app_dpi: raw.per_app_dpi,
             action_ring: raw.action_ring,
+            gamepad: raw.gamepad,
             dpi_presets: raw.dpi_presets,
             dpi: raw.dpi,
             lighting: raw.lighting,
@@ -763,6 +834,7 @@ impl From<RawDeviceConfig> for DeviceConfig {
             invert_scroll: raw.invert_scroll,
             scroll_resolution: raw.scroll_resolution,
             smooth_wheel: raw.smooth_wheel,
+            wheel_zoom: raw.wheel_zoom,
             momentum_scrolling: raw.momentum_scrolling,
             host_switch_targets: raw.host_switch_targets,
             fn_lock: raw.fn_lock,
@@ -770,6 +842,7 @@ impl From<RawDeviceConfig> for DeviceConfig {
             report_rate: raw.report_rate,
             pointer_speed: raw.pointer_speed,
             force_sensing: raw.force_sensing,
+            gesture_haptics: raw.gesture_haptics,
             disabled_keys: raw.disabled_keys,
             onboard_memory: raw.onboard_memory,
             gshift_bindings: raw.gshift_bindings,

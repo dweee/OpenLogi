@@ -56,10 +56,18 @@ v10 adds the per-device `disabled_keys` policy. Older readers reject a v10
 header before parsing its fields. A v9 file without the policy still loads.
 v11 adds the `[flow]` section. Older readers reject a v11 header before
 parsing its fields. A v10 file without the section loads with Flow disabled.
+v12 adds per-device `wheel_zoom` and lets a `CustomShortcut` carry a name
+(see [Actions](#actions)). Older readers reject a v12 header before parsing its
+fields. A v11 file loads unchanged, since `wheel_zoom` is optional and an
+unnamed shortcut keeps the bare chord string.
+v13 stores an Actions Ring layout as an ordered `items` list (supporting folders
+and custom `image` paths) instead of eight named `slots`, and adds per-device
+named `rings` opened by `ShowNamedActionsRing`. Older v12 `slots` load in
+clockwise order and save as `items`.
 
 ## Shape
 
-`schema_version` is required and currently `11`. `selected_device` is an
+`schema_version` is required and currently `13`. `selected_device` is an
 optional physical device key.
 
 `[app_settings]` contains application-wide preferences:
@@ -72,7 +80,10 @@ optional physical device key.
   off, a diverted horizontal thumb wheel still scrolls as a phased gesture (ended after
   120 ms idle) so apps that reveal content on horizontal swipes, like Messages, react;
   vertical wheel output stays a plain wheel. A mouse whose `smooth_wheel` is on
-  eases its main wheel either way
+  eases its main wheel either way. While Command, Control, or Option is held,
+  a wheel tick passes through unanimated: apps that zoom or step per tick under
+  a modifier would count one animated tick as several. Accessibility Zoom's
+  scroll gesture keeps its animated zoom
 - `vertical_scroll_sensitivity`, from `1` through `100` (`14` is 1×);
   continuous trackpad input remains native
 - `thumbwheel_sensitivity`, from `1` through `100` (`14` is 1×)
@@ -136,6 +147,27 @@ optional physical device key.
   one on screen. The state a keyboard reports when it connects is not
   announced. With the setting off the agent shows nothing, and an indicator
   already on screen still closes on its own. Fn Lock is not shown.
+- `action_feedback` (default `true`): when a mouse button or gesture runs an
+  action, the overlay shows what ran in a small pill just above the pointer
+  (below it near the top of the screen). A custom shortcut shows its `label`,
+  else its keys; any other action shows its name. Plain clicks, scrolling,
+  held actions, the Actions Ring and doing nothing show nothing, and neither
+  do keyboard keys. A newer action replaces the one on screen. On Wayland the
+  pill sits at the bottom of the screen, because a client cannot place its
+  own window there.
+- `action_feedback_duration` (default `500`): how long that pill shows, in
+  milliseconds, from `100` to `5000`.
+- `gesture_hint` (default `true`): while a gesture button is held, the
+  overlay shows around the pointer what each of its gestures does: Up above
+  it, Down below, Left and Right to either side, and the action a plain
+  release (click) runs just under it. A custom shortcut shows its `label`,
+  else its keys; any other action shows its name. A direction bound to
+  nothing is left out, and a button with no swipe bound shows no hint. The
+  hint ends on release or as soon as a swipe runs. On Wayland it sits at the
+  bottom of the screen, because a client cannot place its own window there.
+- `gesture_hint_delay` (default `200`): how long the button must be held
+  before the hint shows, in milliseconds, from `0` to `2000`, so a quick
+  click or swipe does not flash it.
 - `animate_desktop_switch` (default `true`, macOS only): Previous Desktop and
   Next Desktop slide to the neighbouring Space. The agent types the "Move left
   a space" or "Move right a space" shortcut from System Settings → Keyboard →
@@ -173,7 +205,8 @@ Common device fields are:
 - `smooth_wheel` for mice with a HID++ `0x2121` wheel: `true` smooths that
   mouse's main wheel in software, as Logi Options+ "Smooth scrolling" does,
   whatever `smooth_scroll` says. The agent switches the wheel to diverted
-  reporting and posts eased scrolling for each report, applying the mouse's
+  reporting and posts eased scrolling for each report, or runs the action that
+  `WheelScrollUp` or `WheelScrollDown` binds, applying the mouse's
   scroll inversion and `vertical_scroll_sensitivity`. While it is on,
   `scroll_resolution` only sets how finely the wheel reports: each report is
   converted back to notches, so a notch scrolls the same distance at either
@@ -191,6 +224,21 @@ Common device fields are:
   `[app_settings.momentum_scrolling]`. Absent, the mouse follows the app-wide
   table. The desktop's Pointer tab writes it, and removes it when the mouse is
   set back to the Settings › General value
+- `wheel_zoom` (macOS): zoom with this mouse's main wheel while a modifier is
+  held alone, as Windows and Linux apps zoom with Ctrl + wheel. Each notch
+  sends the app's Zoom In (`Cmd+=`) or Zoom Out (`Cmd+-`) shortcut instead of
+  scrolling, whatever `smooth_wheel`, `smooth_scroll`, or the scroll
+  sensitivity say; a free-spinning wheel zooms at most one step every 30 ms.
+  Another modifier held on top scrolls as usual. Keys:
+  - `enabled` (default `false`)
+  - `modifier`: `command` (default), `control`, or `option`. When macOS
+    Accessibility Zoom's scroll gesture uses the same modifier, Accessibility
+    Zoom keeps the wheel
+  - `invert` (default `false`): a notch that would scroll towards the top of
+    the page zooms in; `true` swaps the two
+
+  The desktop's Scrolling card writes it; a table left at the defaults is
+  removed
 - `bindings`: a button maps to one action, an independent short/long action
   pair, or a gesture-direction map.
   `Thumbwheel` is the thumb wheel's capacitive tap, bindable from the wheel's
@@ -207,6 +255,22 @@ Common device fields are:
   direction only; the other direction keeps inheriting the default profile.
   Actions that last as long as a press (**DPI Shift**, **G-Shift**, a held
   shortcut) are not offered there, because a wheel turn has no release.
+  `WheelScrollUp` and `WheelScrollDown` are one notch of the main wheel in
+  each direction, named for the way the wheel scrolls: reversing the scroll
+  direction swaps them. Unbound, or bound to `ScrollUp` / `ScrollDown`, the wheel
+  scrolls as usual; any other one-shot action replaces scrolling in that
+  direction and fires once per notch. In the Buttons tab they are the
+  **Wheel Up** and **Wheel Down** choices on the middle button.
+  `{ Macro = "<text>" }` is a timed keyboard macro: key presses with exact
+  hold and delay timing, written in the syntax [MACROS.md](MACROS.md)
+  describes, e.g. `Back = { Macro = "tap 4\nwait 100\ntap Right x4" }`. Only
+  one macro plays at a time; a trigger while one is playing is dropped.
+  `{ SavedMacro = "<name>" }` plays the macro saved under that name in the
+  top-level `[macros]` table, which maps each name to its macro text. Every
+  binding that names a saved macro follows an edit to its text. The Macros
+  window renames a saved macro in every binding at once and resets the
+  bindings of one it deletes; a hand edit that removes a `[macros]` entry
+  leaves its bindings in place, and they play nothing.
   Keyboard keys are named by their HID++ `0x1b04` control: a catalog name such
   as `KeyScreenCapture`, `KeyCalculator` or `KeyLock`, or `control:0x<cid>` for
   any control `openlogi diag controls` reports as divertable. A bound key is
@@ -357,6 +421,16 @@ Common device fields are:
   own force, and the agent never writes one. The desktop app sets it with the
   Press force slider in the Haptic Sense Panel's inspector on the mouse page,
   which saves the force the device reads back
+- `gesture_haptics` for mice with a haptic engine (HID++ `0x19b0`, the MX
+  Master 4): `"tap"` taps the mouse once when a swipe of one of its HID++
+  gesture sources (the gesture button, the DPI button, the Haptic Sense
+  Panel) runs its action. A click, a swipe with no action and a swipe bound
+  to "do nothing" tap nothing, and neither do Back, Forward or Middle-click
+  gestures. Taps play the way scripted haptics do: taps close together share
+  one arming of the engine, and an enable that arming made is handed back
+  once they stop. `"off"` (default) is silent and is omitted. The desktop app
+  sets it with the Haptic feedback switch in those buttons' gesture
+  inspectors on the mouse page
 - `g_key_owner` for G-series keyboards with HID++ `0x8010` G-keys:
   `"openlogi"` hands the whole G1–G5 row to OpenLogi, so every G-key runs its
   binding and an unbound one does nothing; absent or `"keyboard"` leaves the
@@ -519,6 +593,13 @@ and devices here. Its fields are:
 - `enabled` and `require_modifier` (both default `false`). With
   `require_modifier` on, the cursor crosses a configured screen edge only while
   Control is held.
+- On Linux, a handoff to another machine starts on X11 and on Wayland
+  compositors that offer the wlroots layer shell and xdg-output (sway, Hyprland,
+  niri, river). There the cursor crosses only after resting on the edge for a
+  moment, `require_modifier` keeps every edge from crossing because no client
+  can read the held keys, the outermost pixel of a configured edge takes the
+  clicks and scrolling meant for what lies under it, and the cursor stays where
+  the other machine left it when the devices come back.
 - `[[flow.peers]]`: one trusted machine each, with a `name`, its
   `public_key` (`ed25519:` and 64 lower-case hex digits), and optional
   `addresses`. Each address is an IP, a hostname, or `host:port`, tried
@@ -549,15 +630,82 @@ key = "unit:0f1e2d3c"
 peer_channels = { self = 0, "work-laptop" = 1 }
 ```
 
+The Flow window shows "Can't switch yet" when moving the pointer off an edge
+cannot switch from this computer. Other computers can still switch to it. The
+window names the reason:
+
+- This session does not let OpenLogi read the pointer, as on Wayland. Switch
+  back with the device's Easy-Switch button.
+- `app_settings.capture_mouse_events` is `false`. Set it to `true`; it takes
+  effect when the background agent restarts.
+- The OS mouse hook is not running. On macOS and Linux, check Permissions in
+  Settings. On Windows, quit OpenLogi from its icon in the taskbar notification
+  area and open it again.
+
 The config stops loading when a peer name is empty, `self`, or has surrounding
 whitespace or control characters, two peers share a name or public key, two
 layout entries use the same edge, a layout entry or `peer_channels` names a
 peer that `[[flow.peers]]` does not define, two device entries share a key, a
 device has no `self` slot, or two machines share one slot.
 
+Update OpenLogi on every computer that shares devices through Flow. A computer
+on 0.9.0 still connects, but it refuses a handoff while its own device list
+wrongly shows the device as connected, so updating only the other one does not
+help.
+
 After a Flow handoff to Windows, the first wheel notch can scroll in the opposite
 direction if you scroll before the mouse accepts its saved scroll direction.
 See [Windows wheel direction after handoff](FLOW-PROTOCOL.md#windows-wheel-direction-after-handoff).
+
+### Virtual gamepad
+
+A mouse with a haptic motor, such as the MX Master 4, can stand for a game
+controller. Turn on **Create virtual gamepad** on the mouse's **Device** tab
+and OpenLogi adds a controller for it: games and browsers see a gamepad, and
+the rumble they send it plays on the mouse. The controller gets its own card
+in the device list, and its page holds the rest of its settings, in the
+mouse's entry:
+
+```toml
+[devices."unit:a393cae0".gamepad]
+enabled = true
+rumble = true                 # the default; false drops a game's rumble
+buttons = { Back = "A", Forward = "B", GestureButton = "RightBumper" }
+```
+
+- `buttons` maps a mouse button to a controller button: `A`, `B`, `X`, `Y`,
+  `LeftBumper`, `RightBumper`, `LeftTrigger`, `RightTrigger`, `Select`,
+  `Start`, `LeftStick`, `RightStick` (the stick clicks), `DpadUp`,
+  `DpadDown`, `DpadLeft` or `DpadRight`. While the controller is on, a mapped
+  button presses its controller button for as long as it is held, in every
+  application, instead of running its own binding; the mouse's **Buttons**
+  tab shows it as **Gamepad A** and so on. The left and right click are
+  never mapped, even by a hand edit, so the pointer stays usable.
+- Browsers show a controller to a page only after one of its buttons is
+  pressed, so map at least one.
+- The controller exists while its option is on and the agent runs, even while
+  the mouse sleeps. Its rumble plays only while the mouse is connected. When
+  the agent cannot create it, its card shows offline, the agent's log says
+  why, and the agent tries again, less often each time, up to every five
+  minutes.
+- A game's rumble is a continuous vibration; the mouse's motor plays short
+  pulses, so rumble plays as a pulse every 120 ms, the stronger one while the
+  game's heavy motor dominates. It does not turn the mouse's haptics on: a
+  mouse with haptics switched off stays silent.
+- **Linux**: each controller is a uinput device named `OL virtual gamepad`,
+  laid out as a wired Xbox 360 controller and carrying its vendor and product
+  ID, so SDL, Steam and browsers map it as they would a real one. A trigger
+  goes fully in or out. The agent needs write access to
+  `/dev/uinput`, as for its virtual keyboard.
+- **macOS**: each controller is an `IOHIDUserDevice`, created under the same
+  entitlement as the virtual keyboard, so a build from source without it
+  creates none. macOS games and browsers send rumble only to controllers they
+  recognize, so it presents itself as a wired DualShock 4 (Sony's vendor and
+  product ID, under the name `OpenLogi Virtual Gamepad`): Chrome, SDL and
+  Steam read its buttons and send it rumble as they would a real one. A
+  trigger goes fully in or out.
+- **Windows** cannot create a virtual controller without installing a driver,
+  so the option is shown switched off.
 
 ## Actions
 
@@ -642,8 +790,27 @@ and choose **Custom Shortcut**. Both editors accept the `Modifier+Key` (or
 single-key) chord syntax below — such as `Cmd+Shift+P`, `Ctrl+Alt+T`,
 `Super+End`, or `PageUp`. The keyboard editor shows an inline error on Save
 for bare modifiers (such as `Ctrl+Shift`) or unrecognised key names and keeps
-the draft open. The Actions Ring editor uses **Add** and leaves invalid input
-unchanged without showing an error.
+the draft open. The Actions Ring editor commits the chord with **Add** or
+Enter, shows the same kind of inline error under the field and leaves the
+slot unchanged; **Record** fills the field from the next chord pressed, and
+Escape cancels the recording. Typing a new chord over a named shortcut in
+either editor keeps its name.
+
+A custom shortcut may carry a name, shown in place of its chord wherever the
+binding is listed. Write it as a `{ keys, label }` table; a shortcut without a
+name stays a bare chord string:
+
+```toml
+[devices."<physical-key>".bindings.GestureButton]
+Click = { CustomShortcut = { keys = "Alt+Shift+F", label = "Voice input" } }
+Up = { CustomShortcut = "Ctrl+Shift+Space" }
+```
+
+The name is trimmed and must be one line of at most 64 characters; a table
+without `label`, or with any other field, stops the config from loading. In
+the desktop app, the mouse button's **Custom shortcut** editor takes an
+optional **Name** beside the chord when the shortcut is tapped. Held chords
+(`HoldShortcut`, `TapKeyHoldingModifiers`) have no name.
 
 On Linux, `OpenApplication` decides how to run `path` in this order:
 
@@ -780,6 +947,10 @@ Top = { action = { CustomShortcut = "Cmd+Shift+P" }, icon = "Keyboard", label = 
 ```
 
 `ShowActionsRing` is rejected inside a ring slot to prevent recursive rings.
+In the desktop app, the slot editor's **Name** field sets `label` (a blank
+name restores the action's own) and the icon picker sets `icon`. A slot's
+`label` is shown verbatim; without one, the ring shows the shortcut's own
+`label`, else the action's name in the overlay's language.
 
 The ring chooses a slot by direction. A slot lights up as soon as the pointer
 leaves the centre circle. Inside the circle nothing is chosen: a click there,
